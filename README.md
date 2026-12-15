@@ -2,7 +2,7 @@
 
 CoreServer is the core server of a Tetronet network. Devices (modems, address machines) connect to it over
 WebSocket and get an address, and it routes packets between them. Core servers also link to each other
-over **ICSP**, an encrypted binary protocol over TCP, so packets can travel between networks.
+over **ICSP** using authenticated I2P streams or encrypted TCP links, so packets can travel between networks.
 
 Community: [t.me/TetronetCommunications](https://t.me/TetronetCommunications)
 
@@ -16,7 +16,7 @@ Community: [t.me/TetronetCommunications](https://t.me/TetronetCommunications)
   from other networks that claim to come from ours are dropped.
 - **Links between core servers (ICSP)** with a routing table that updates itself. Routes appear and
   disappear as links go up and down (with split horizon), and the hop count (`max_hops`) is limited.
-- **Encryption of the wires (CableEncryption v1.5)**: everything between core servers is AES-256-GCM
+- **Encryption of the wires (CableEncryption v1.5)**: TCP links between core servers use AES-256-GCM
   with pre-shared keys. There's no handshake and no plaintext headers, so the TCP stream looks like random
   bytes. Small packets get random padding, keep-alives go out at random intervals, and replayed connections
   are refused.
@@ -105,7 +105,8 @@ The main settings:
 | `use_tls`, `tls_key_path`, `tls_cert_path` | | `wss://` directly, or `false` behind a reverse proxy that handles TLS |
 | `max_clients`, `max_clients_per_ip` | `2000`, `50` | connection limits (raise the per-IP limit behind a proxy) |
 | `enforce_source_address` | `true` | anti-spoofing of `package_info.from` |
-| `wires` | `[]` | other core servers to link with: `"host:port"` or `"host"` (port 6336) |
+| `wires` | `[]` | other core servers to link with: `"host:port"` or `"host"` (port 6336), or a classic 52-character Base32 address ending in `.b32.i2p` |
+| `i2p_enabled` | `false` | start bundled i2pd even with no I2P neighbors, to obtain your own address |
 | `icsp_port` | `6336` | port where other core servers connect to us (`0` means only dial out) |
 | `seckeys` | | wire encryption keys, see below |
 
@@ -135,7 +136,28 @@ sides dial, one connection is kept. Example for servers `a.example.org` (network
 Each server stores the key under **its own name for the wire**, exactly as written in its `wires`.
 The key must be the same on both sides.
 
-## Exchanging encryption keys
+## I2P peering
+
+Set `"i2p_enabled": true` and start CoreServer. The server prints its public I2P address as soon as it loads or creates its identity. Exchange these public addresses over a
+trusted channel, add the other server's address to `wires` on each side and restart.
+An I2P address in `wires` enables the router automatically. TCP and I2P neighbors
+can share the same list. I2P connections use SAM Streaming with destination authentication.
+The receiver checks the peer's Destination against its allowlist before handling ICSP frames.
+Only TCP neighbors use `seckeys` and `icsp_port`.
+
+Keep the directory `<config-file>.i2p` private to the service account. Back up
+`destination.key` there to preserve the peer address across reinstalls. Each running
+instance needs its own config and state directory. The SAM interface runs on loopback
+on a dynamically allocated port. Run on a trusted host. Router diagnostics are in
+`router.log` inside the state directory.
+
+Keep the published `vendor/i2pd` directory beside the executable. It contains i2pd
+3.0.0 from the upstream Windows x64 or Debian 12 x64 release, reseed certificates,
+and license notices. The Linux bundle includes Boost 1.81 and MiniUPnPc and uses
+system OpenSSL 3, zlib, libstdc++, libgcc and glibc. Windows and Linux x64 builds
+should be published for the target RID when cross-compiling.
+
+## Exchanging TCP encryption keys
 
 A wire key is 32 bytes written as 64 hex digits. Anyone who has it can read and forge everything on that wire,
 so treat it like a password.

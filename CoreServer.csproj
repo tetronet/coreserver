@@ -27,4 +27,12 @@
     <Content Update="config.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
   </ItemGroup>
 
+  <PropertyGroup>
+    <RouterRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</RouterRid>
+    <RouterRid Condition="'$(RouterRid)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</RouterRid>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Update="vendor/i2pd/$(RouterRid)/*;vendor/i2pd/certificates/**/*;vendor/i2pd/LICENSE"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
 </Project>

@@ -16,10 +16,11 @@ namespace CoreServer;
 // waited longer than max_queue_delay_ms, like on WebSocket peers. Frames are sent in batches
 // (one syscall for many small packets).
 //
-// Everything on the socket is encrypted (CableEncryption.cs). keys = the keys this connection may
+// TCP uses CableEncryption. Authenticated I2P streams carry ICSP frames directly.
+// For TCP, keys = the keys this connection may
 // use: one for a dialed wire; for an accepted one, every wire on that IP, and the first record that
 // decrypts picks the key (we send nothing until then).
-sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys)
+sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bool i2p = false)
 {
     const int ReceiveBufferBytes = 256 * 1024;   // several big Transmit frames per read (there are few links)
     const int MaxBufferedFrame = 4 * 1024 * 1024; // bigger frames are skipped unread (unknown type, absurd size)
@@ -64,9 +65,10 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys)
         string why = "closed by the neighbor";
         try
         {
-            await ReceiveLoopAsync();
+            if (i2p) await ReceiveI2pAsync();
+            else await ReceiveLoopAsync();
         }
-        catch (Exception e) when (e is SocketException or ObjectDisposedException or OperationCanceledException or InvalidDataException)
+        catch (Exception e) when (e is SocketException or ObjectDisposedException or OperationCanceledException or IOException or InvalidDataException)
         {
             why = e.Message;
         }
@@ -101,6 +103,25 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys)
     }
 
     // === receiving ===
+    async Task ReceiveI2pAsync()
+    {
+        using var stream = new NetworkStream(socket, ownsSocket: false);
+        var header = new byte[4];
+        byte[] buffer = new byte[4096];
+        while (true)
+        {
+            await stream.ReadExactlyAsync(header, cts.Token);
+            uint length = BinaryPrimitives.ReadUInt32BigEndian(header);
+            if (length == 0 || length > MaxBufferedFrame - 4) throw new InvalidDataException("Invalid I2P frame length");
+            int size = (int)length + 4;
+            if (buffer.Length < size) buffer = new byte[size];
+            header.CopyTo(buffer, 0);
+            await stream.ReadExactlyAsync(buffer.AsMemory(4, (int)length), cts.Token);
+            Volatile.Write(ref lastHeard, Environment.TickCount64);
+            Handle(buffer.AsSpan(0, size));
+        }
+    }
+
     async Task ReceiveLoopAsync()
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(ReceiveBufferBytes);
@@ -441,7 +462,7 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys)
                 await wake.WaitAsync(cts.Token);
                 Volatile.Write(ref wakePending, 0);
                 var cipher = sendCipher;
-                if (cipher == null) continue; // accepted connection, key not known yet: queues wait
+                if (!i2p && cipher == null) continue; // accepted connection, key not known yet: queues wait
                 while (true)
                 {
                     int bytes = 0;
@@ -475,7 +496,7 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys)
                             ArrayPool<byte>.Shared.Return(output);
                             output = ArrayPool<byte>.Shared.Rent(needed);
                         }
-                        if (!saltSent)
+                        if (!i2p && !saltSent)
                         {
                             sendSalt.CopyTo(output, 0); // our direction starts with our salt
                             length = CableEncryption.SaltBytes;
@@ -484,7 +505,13 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys)
                         foreach (var m in batch)
                         {
                             var frame = m.Buffer.AsSpan(0, m.Length);
-                            length += cipher.Seal(frame, CableEncryption.Padding(frame.Length), output.AsSpan(length));
+                            if (i2p)
+                            {
+                                frame.CopyTo(output.AsSpan(length));
+                                length += frame.Length;
+                                continue;
+                            }
+                            length += cipher!.Seal(frame, CableEncryption.Padding(frame.Length), output.AsSpan(length));
                         }
                     }
                     finally
@@ -492,8 +519,13 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys)
                         foreach (var m in batch) m.Release();
                         batch.Clear();
                     }
-                    int sent = await socket.SendAsync(output.AsMemory(0, length), SocketFlags.None);
-                    if (sent != length) throw new SocketException((int)SocketError.ConnectionAborted);
+                    int sent = 0;
+                    while (sent < length)
+                    {
+                        int count = await socket.SendAsync(output.AsMemory(sent, length - sent), SocketFlags.None, cts.Token);
+                        if (count == 0) throw new EndOfStreamException();
+                        sent += count;
+                    }
                 }
             }
         }

@@ -9,6 +9,8 @@ sealed record Wire(string Name, string Host, int Port, int Index)
 {
     public const int DefaultPort = 6336; // standard ICSP-over-TCP port
 
+    public bool IsI2p => Host.EndsWith(".b32.i2p", StringComparison.OrdinalIgnoreCase);
+
     public override string ToString() => Host.Contains(':') ? $"[{Host}]:{Port}" : $"{Host}:{Port}";
 
     public static Wire? Parse(string text, int index)
@@ -38,6 +40,8 @@ sealed record Wire(string Name, string Host, int Port, int Index)
         int number = DefaultPort;
         if (port != null && !int.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out number)) return null;
         if (host.Length == 0 || host.Contains(' ') || number is < 1 or > 65535) return null;
+        if (host.TrimEnd('.').EndsWith(".b32.i2p", StringComparison.OrdinalIgnoreCase) &&
+            (port != null || !I2p.IsAddress(host))) return null;
         return new Wire(text, host, number, index);
     }
 }
@@ -55,13 +59,15 @@ static class IcspNet
 
     public static void Start(CancellationToken stopping)
     {
+        if (Config.I2pEnabled || Config.Wires.Any(w => w.IsI2p)) _ = I2p.RunAsync(stopping);
         if (!Enabled) return;
         for (int i = 0; i < wireIps.Length; i++) wireIps[i] = [];
-        foreach (var wire in Config.Wires) _ = DialLoopAsync(wire, stopping);
-        if (Config.IcspPort != 0) _ = ListenAsync(stopping);
+        foreach (var wire in Config.Wires.Where(w => !w.IsI2p)) _ = DialLoopAsync(wire, stopping);
+        bool listenTcp = Config.IcspPort != 0 && Config.Wires.Any(w => !w.IsI2p);
+        if (listenTcp) _ = ListenAsync(stopping);
         _ = Routes.RunAsync(stopping);
         Log.Info($"ICSP: core server {Config.LocalAddress}, {Config.Wires.Length} wire(s)" +
-                 (Config.IcspPort != 0 ? $", listening on port {Config.IcspPort}" : ", not listening"));
+                 (listenTcp ? $", TCP port {Config.IcspPort}" : ", no TCP listener"));
     }
 
     // === one link per neighbor ===
@@ -261,7 +267,7 @@ static class IcspNet
         long now = Environment.TickCount64;
         long last = Volatile.Read(ref lastResolveAll);
         if (now - last < 30_000 || Interlocked.CompareExchange(ref lastResolveAll, now, last) != last) return keys;
-        foreach (var wire in Config.Wires)
+        foreach (var wire in Config.Wires.Where(w => !w.IsI2p))
         {
             try { await ResolveAsync(wire, stopping); }
             catch (Exception e) when (e is SocketException or OperationCanceledException) { /* keep the old list */ }

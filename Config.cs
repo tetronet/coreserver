@@ -52,6 +52,7 @@ static class Config
 
     // === ICSP (links to other core servers) ===
     public static int IcspPort { get; private set; }         // 0 = don't listen, only dial
+    public static bool I2pEnabled { get; private set; }
     public static Wire[] Wires { get; private set; } = [];   // empty = ICSP off
     public static int IcspKeepAliveIntervalMs { get; private set; }
     public static int IcspTimeoutMs { get; private set; }
@@ -111,6 +112,7 @@ static class Config
         ReceiveBufferBytes = s.ReceiveBufferBytes;
         EnforceSourceAddress = s.EnforceSourceAddress;
         IcspPort = s.IcspPort;
+        I2pEnabled = s.I2pEnabled;
         Wires = s.Wires.Select((w, i) => Wire.Parse(w, i)!).ToArray();
         IcspKeepAliveIntervalMs = s.IcspKeepAliveIntervalMs;
         IcspTimeoutMs = s.IcspTimeoutMs;
@@ -129,6 +131,7 @@ static class Config
         var generated = new List<(string Wire, string Hex)>();
         foreach (var wire in Wires)
         {
+            if (wire.IsI2p) { keys[wire.Index] = []; continue; }
             if (s.SecKeys.TryGetValue(wire.Name, out string? hex) && hex.Length > 0)
             {
                 keys[wire.Index] = Convert.FromHexString(hex);
@@ -158,7 +161,7 @@ static class Config
                               "ICSP over this wire won't work until seckeys has a key for it");
             }
         }
-        if (Wires.Length > 0 && !OperatingSystem.IsWindows()
+        if (Wires.Any(w => !w.IsI2p) && !OperatingSystem.IsWindows()
             && (File.GetUnixFileMode(Path) & UnixFileMode.OtherRead) != 0)
         {
             Log.Info($"WARNING: {Path} holds ICSP keys but every user on this machine can read it (chmod 600 it)");
@@ -270,6 +273,7 @@ sealed class Settings
     public bool EnforceSourceAddress { get; set; } = true;
 
     public int IcspPort { get; set; } = Wire.DefaultPort;
+    public bool I2pEnabled { get; set; }
     public string[] Wires { get; set; } = [];
     public int IcspKeepAliveIntervalMs { get; set; } = 2000;
     public int IcspTimeoutMs { get; set; } = 10000;
@@ -317,6 +321,7 @@ static class SettingsJson
         Bool("enforce_source_address", s => s.EnforceSourceAddress, (s, v) => s.EnforceSourceAddress = v),
 
         Int("icsp_port", s => s.IcspPort, (s, v) => s.IcspPort = v),
+        Bool("i2p_enabled", s => s.I2pEnabled, (s, v) => s.I2pEnabled = v),
         StrArray("wires", s => s.Wires, (s, v) => s.Wires = v),
         Int("icsp_keepalive_interval_ms", s => s.IcspKeepAliveIntervalMs, (s, v) => s.IcspKeepAliveIntervalMs = v),
         Int("icsp_timeout_ms", s => s.IcspTimeoutMs, (s, v) => s.IcspTimeoutMs = v),
