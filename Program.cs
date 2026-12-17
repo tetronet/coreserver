@@ -8,8 +8,9 @@ using CoreServer;
 try
 {
     Config.Load(args);
+    Inspection.Initialize();
 }
-catch (ConfigException e)
+catch (Exception e) when (e is ConfigException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
 {
     Log.Error($"Bad configuration: {e.Message}");
     return 1;
@@ -52,21 +53,34 @@ builder.WebHost.ConfigureKestrel(kestrel =>
 {
     kestrel.AddServerHeader = false;
     kestrel.Limits.MaxResponseBufferSize = Config.SocketSendBufferBytes;
-    kestrel.ListenAnyIP(Config.Port, listen =>
+    static void ConfigureTls(ListenOptions listen)
     {
-        listen.Protocols = HttpProtocols.Http1; // WebSocket over plain HTTP/1.1 upgrade, as before
-        if (Config.UseTls)
+        listen.Protocols = HttpProtocols.Http1;
+        listen.UseHttps(new TlsHandshakeCallbackOptions
         {
-            listen.UseHttps(new TlsHandshakeCallbackOptions
-            {
-                OnConnection = _ => ValueTask.FromResult(Tls.Options),
-            });
-        }
-    });
+            OnConnection = _ => ValueTask.FromResult(Tls.Options),
+        });
+    }
+
+    if (Config.UseTls && Config.TlsListenAddresses.Length > 0)
+    {
+        foreach (var ip in Config.TlsListenAddresses.Distinct())
+            kestrel.Listen(ip, Config.Port, ConfigureTls);
+        kestrel.Listen(IPAddress.Loopback, Config.Port, listen => listen.Protocols = HttpProtocols.Http1);
+    }
+    else
+    {
+        kestrel.ListenAnyIP(Config.Port, listen =>
+        {
+            if (Config.UseTls) ConfigureTls(listen);
+            else listen.Protocols = HttpProtocols.Http1;
+        });
+    }
 });
 
 var app = builder.Build();
 var stopping = app.Lifetime.ApplicationStopping;
+_ = Inspection.ReloadAsync(stopping);
 IcspNet.Start(stopping);
 
 // the WebSocket gets a BatchingStream under it, so the send loop can write many messages at once

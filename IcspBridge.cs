@@ -30,11 +30,14 @@ static class IcspBridge
                                 ReadOnlySpan<char> receiver, ReadOnlySpan<char> source, double? hops)
     {
         // Max Hops is mandatory in ICSP, so a packet without it stays in our network.
-        // After our own decrement 0 would only be dropped by the next core server.
-        if (hops is not double h || h - 1 < 1 || h - 1 > ushort.MaxValue) return;
+        if (hops is not double h || h - 1 > ushort.MaxValue) return;
         if (receiver.Length > 255 || source.Length > 255) return;
         var link = Router.FindRemote(receiver);
-        if (link == null) return;
+        if (link == null)
+        {
+            SendUnknownNetwork(source);
+            return;
+        }
 
         if (!TryNumber(Token(msg, p.ConnStart, p.ConnEnd), uint.MaxValue, out ulong connection)
             || !TryBool(Token(msg, p.LastStart, p.LastEnd), out bool isLast)
@@ -93,6 +96,68 @@ static class IcspBridge
     bad:
         Log.Debug("ICSP: packet doesn't fit into Transmit (bad base64 or too long field), dropped");
         ArrayPool<byte>.Shared.Return(buffer);
+    }
+
+    public static void NotifyExpired(ReadOnlySpan<byte> msg, in DataTransmission.Packet p, ReadOnlySpan<char> source)
+    {
+        var token = Token(msg, p.TypeStart, p.TypeEnd);
+        // Each UTF-8 byte may take up to six characters in escaped JSON.
+        if (token.Length > 255 * 6 + 2 ||
+            !TryNumber(Token(msg, p.ConnStart, p.ConnEnd), uint.MaxValue, out var connection)) return;
+        Span<byte> type = stackalloc byte[token.Length];
+        int n = CopyText(token, type, 255);
+        if (n >= 0) SendHopsExpired(source, type[..n], (uint)connection);
+    }
+
+    static void SendHopsExpired(ReadOnlySpan<char> destination, ReadOnlySpan<byte> type, uint connection)
+    {
+        Span<byte> data = stackalloc byte[7 + type.Length];
+        data[0] = 0x14;
+        data[1] = 0x02;
+        data[2] = (byte)type.Length;
+        type.CopyTo(data[3..]);
+        BinaryPrimitives.WriteUInt32BigEndian(data[(3 + type.Length)..], connection);
+        SendPacketDied(destination, data);
+    }
+
+    static void SendUnknownNetwork(ReadOnlySpan<char> destination) => SendPacketDied(destination, [0x14, 0x2F]);
+
+    static void SendPacketDied(ReadOnlySpan<char> destination, ReadOnlySpan<byte> data)
+    {
+        const uint notificationConnection = 4000000223;
+        ReadOnlySpan<byte> query = "legacytnet"u8;
+        ulong messageId = (ulong)Random.Shared.NextInt64(1L << 53);
+        string local = Config.LocalAddress;
+        if (Router.IsLocal(destination))
+        {
+            var t = new Icsp.TransmitView
+            {
+                Source = System.Text.Encoding.ASCII.GetBytes(local), QueryType = query,
+                ConnectionId = notificationConnection, IsLast = true, MessageId = messageId, Data = data
+            };
+            DeliverLocal(in t, destination, ushort.MaxValue);
+            return;
+        }
+        if (destination.Length > 255 || local.Length > 255) return;
+        var link = Router.FindRemote(destination);
+        int length = Icsp.HeaderBytes + 30 + destination.Length + local.Length + query.Length + data.Length;
+        if (link == null || !link.CanAcceptPacket(length)) return;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
+        var w = new Icsp.Writer(buffer) { Position = Icsp.HeaderBytes };
+        w.U16(ushort.MaxValue);
+        w.ShortAscii(destination);
+        w.ShortAscii(local);
+        w.U8((byte)query.Length);
+        w.Bytes(query);
+        w.U32(notificationConnection);
+        w.U8(Icsp.True);
+        w.U64(0);
+        w.U64(messageId);
+        w.U16((ushort)data.Length);
+        w.Bytes(data);
+        w.U16(0);
+        Icsp.WriteHeader(buffer, Icsp.Transmit, w.Position);
+        link.SendPacket(new Outgoing(buffer, w.Position, Pooled: true));
     }
 
     static ReadOnlySpan<byte> Token(ReadOnlySpan<byte> msg, int start, int end) => end == 0 ? default : msg[start..end];
@@ -171,8 +236,8 @@ static class IcspBridge
     public static void OnTransmit(IcspLink from, ReadOnlySpan<byte> frame)
     {
         // a bad boolean or a truncated frame: ignored. Max Hops 0: dropped, whatever the destination.
-        if (!Icsp.TryParseTransmit(frame, out var t) || t.Hops == 0) return;
-        ushort hops = (ushort)(t.Hops - 1);
+        if (!Icsp.TryParseTransmit(frame, out var t)) return;
+
 
         Span<char> receiver = stackalloc char[255];
         if (!ToAddress(t.Destination, receiver)) return;
@@ -187,18 +252,29 @@ static class IcspBridge
             return;
         }
 
-        if (network.SequenceEqual(Config.LocalAddress))
+        bool isLocal = network.SequenceEqual(Config.LocalAddress);
+        if (t.Hops == 0)
+        {
+            Span<char> source = stackalloc char[t.Source.Length];
+            if (ToAddress(t.Source, source)) SendHopsExpired(source, t.QueryType, t.ConnectionId);
+            return;
+        }
+
+        ushort hops = (ushort)(t.Hops - 1);
+        if (isLocal)
         {
             DeliverLocal(in t, receiver, hops);
             return;
         }
 
         // transit: the frame goes on unchanged except Max Hops
-        if (hops == 0) return;
+
         var next = Routes.Find(network);
         if (next == null)
         {
             Log.Debug($"ICSP: no route to network {network}");
+            Span<char> source = stackalloc char[t.Source.Length];
+            if (ToAddress(t.Source, source)) SendUnknownNetwork(source);
             return;
         }
         if (!next.CanAcceptPacket(frame.Length)) return;
@@ -212,7 +288,7 @@ static class IcspBridge
     {
         var peer = Router.FindLocal(receiver);
         if (peer == null) return;
-        Span<char> source = stackalloc char[255];
+        Span<char> source = stackalloc char[t.Source.Length];
         if (!t.Source.IsEmpty && !ToAddress(t.Source, source)) return;
         source = source[..t.Source.Length];
 

@@ -13,6 +13,8 @@ static class Protocol
     public enum Event { Unknown, DeviceType, SelfAddr, DataTransmission }
 
     // === server -> client control messages ===
+    public static readonly Outgoing Required = Control("""["inspection-required"]""");
+    public static readonly Outgoing Recommended = Control("""["inspection-recommended"]""");
     public static readonly Outgoing GetAddr = Control("""["get-addr"]""");
     public static readonly Outgoing AddrOk = Control("""["addr-ok"]""");
     public static readonly Outgoing GetDeviceType = Control("""["get-device-type"]""");

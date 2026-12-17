@@ -186,7 +186,12 @@ static class DataTransmission
         double? hops = null;
         if (info.HopsStart >= 0)
         {
-            if (info.Hops is not double h || h != Math.Floor(h) || h <= 0) return false;
+            if (info.Hops is not double h || h != Math.Floor(h)) return false;
+            if (h <= 0)
+            {
+                IcspBridge.NotifyExpired(msg, in info, fromLength >= 0 ? from[..fromLength] : sender.Address.AsSpan());
+                return false;
+            }
             hops = h;
         }
 

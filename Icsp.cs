@@ -145,7 +145,7 @@ static class Icsp
         public void U16(ushort v) { BinaryPrimitives.WriteUInt16BigEndian(Free, v); Position += 2; }
         public void U32(uint v) { BinaryPrimitives.WriteUInt32BigEndian(Free, v); Position += 4; }
         public void U64(ulong v) { BinaryPrimitives.WriteUInt64BigEndian(Free, v); Position += 8; }
-        public void Bytes(ReadOnlySpan<byte> v) { v.CopyTo(Free); Position += v.Length; }
+        public void Bytes(scoped ReadOnlySpan<byte> v) { v.CopyTo(Free); Position += v.Length; }
 
         // ASCII chars (digits and '-') as bytes, behind a u8 length
         public void ShortAscii(ReadOnlySpan<char> v)

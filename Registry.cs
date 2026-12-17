@@ -15,6 +15,64 @@ static class Registry
     static readonly Lock gate = new();
     static int clients;
 
+    static readonly Dictionary<string, string> byLogin = new(StringComparer.Ordinal);
+    static readonly Dictionary<string, string> owner = new(StringComparer.Ordinal);
+    static string BindingsPath => Path.Combine(Path.GetDirectoryName(Config.Path)!, "smla-bindings.json");
+    static FileStream? bindingsLock;
+
+    public static void LoadBindings()
+    {
+        // A second writer with a stale snapshot could otherwise overwrite a reservation.
+        bindingsLock = new FileStream(BindingsPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        byte[] bytes;
+        try { bytes = File.ReadAllBytes(BindingsPath); }
+        catch (FileNotFoundException) { return; }
+        using var doc = System.Text.Json.JsonDocument.Parse(bytes);
+        if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+            throw new InvalidDataException("Invalid smla-bindings.json object.");
+        foreach (var row in doc.RootElement.EnumerateObject())
+        {
+            string? address = row.Value.ValueKind == System.Text.Json.JsonValueKind.String ? row.Value.GetString() : null;
+            if (string.IsNullOrEmpty(row.Name) || address == null || Addresses.Parse(address) is not { } blocks ||
+                !Addresses.IsSlave(blocks) || string.Join('-', blocks) != address ||
+                !owner.TryAdd(address, row.Name) || !byLogin.TryAdd(row.Name, address))
+                throw new InvalidDataException("Invalid or duplicate SMLA binding.");
+        }
+    }
+
+    // Called under gate, before publishing the address or sending success to the peer.
+    static bool Bind(string login, string address)
+    {
+        string temp = BindingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                using var json = new System.Text.Json.Utf8JsonWriter(file);
+                json.WriteStartObject();
+                foreach (var pair in byLogin) json.WriteString(pair.Key, pair.Value);
+                json.WriteString(login, address);
+                json.WriteEndObject();
+                json.Flush();
+                file.Flush(true);
+            }
+            File.Move(temp, BindingsPath, true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Error("Could not save SMLA reservation.");
+            return false;
+        }
+        finally
+        {
+            try { File.Delete(temp); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Error("Could not remove temporary bindings file."); }
+        }
+        byLogin.Add(login, address);
+        owner.Add(address, login);
+        return true;
+    }
+
     // slave = the digits of the slave block, e.g. "850"
     public static Peer? FindSlave(ReadOnlySpan<char> slave)
     {
@@ -59,12 +117,16 @@ static class Registry
     {
         lock (gate)
         {
+            if (peer.Login is string login && byLogin.TryGetValue(login, out string? saved))
+                return TryClaim(peer, saved) ? saved : null;
             for (int i = 0; i < Config.MaxAddressAllocationAttempts; i++)
             {
                 int slot = RandomNumberGenerator.GetInt32(space);
                 if (slots[slot] == null)
                 {
                     string address = Config.LocalAddress + "-" + slot.ToString().PadLeft(Config.SmlaLength, '0');
+                    if (owner.ContainsKey(address)) continue;
+                    if (peer.Login != null && !Bind(peer.Login, address)) return null;
                     Register(peer, address, slot);
                     return address;
                 }
@@ -79,6 +141,8 @@ static class Registry
         int slot = SlotOf(address.AsSpan(address.Length - Config.SmlaLength));
         lock (gate)
         {
+            if (owner.TryGetValue(address, out var login) && login != peer.Login) return false;
+            if (peer.Login != null && byLogin.TryGetValue(peer.Login, out var saved) && saved != address) return false;
             var holder = slots[slot];
             if (holder != null && holder != peer && holder.IsOpen) return false;
             Register(peer, address, slot);

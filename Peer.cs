@@ -10,6 +10,12 @@ sealed class Peer(WebSocket ws, IPAddress ip, BatchingStream? stream)
 {
     readonly SendQueue queue = new();
 
+    public string? Login { get; private set; }
+    readonly Lock inspectionGate = new();
+    volatile bool awaitingInspection;
+    bool required;
+    string? rejection;
+
     public string? Address { get; private set; }
     public int Slot { get; private set; } // index in Registry, valid once Address is set
     // pre-encoded JSON used to stamp package_info.from: "7-850" and ,"from":"7-850"
@@ -22,11 +28,18 @@ sealed class Peer(WebSocket ws, IPAddress ip, BatchingStream? stream)
     public async Task RunAsync(CancellationToken stopping)
     {
         var sending = queue.RunAsync(ws, stream);
-        _ = DropIfUnregisteredAsync();
-        Send(Protocol.GetAddr);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        if (Config.InspectionMode == "off") BeginRegistration(lifetime.Token);
+        else
+        {
+            required = Config.InspectionMode == "required" && !ip.Equals(IPAddress.Loopback);
+            awaitingInspection = true;
+            Send(required ? Protocol.Required : Protocol.Recommended);
+            _ = InspectionDeadlineAsync(lifetime.Token);
+        }
         try
         {
-            await ReceiveLoopAsync(stopping);
+            await ReceiveLoopAsync(lifetime.Token);
         }
         catch (Exception e)
         {
@@ -35,9 +48,15 @@ sealed class Peer(WebSocket ws, IPAddress ip, BatchingStream? stream)
         finally
         {
             Log.Debug($"Disconnected address: {Address} ({ip})");
+            lifetime.Cancel();
             Registry.Release(this);
             queue.Close();
             await sending;
+            if (rejection != null && IsOpen)
+            {
+                try { await ws.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, rejection, stopping); }
+                catch (WebSocketException) { }
+            }
             if (ws.State == WebSocketState.CloseReceived)
             {
                 try { await ws.CloseOutputAsync(ws.CloseStatus ?? WebSocketCloseStatus.NormalClosure, null, CancellationToken.None); }
@@ -82,6 +101,25 @@ sealed class Peer(WebSocket ws, IPAddress ip, BatchingStream? stream)
                     try
                     {
                         // true = the buffer itself was forwarded (zero-copy) and now belongs to a send queue
+                        if (awaitingInspection)
+                        {
+                            lock (inspectionGate)
+                            {
+                                if (awaitingInspection)
+                                {
+                                    bool valid = Inspection.ReadAnswer(buffer.AsMemory(0, length), out var login);
+                                    Array.Clear(buffer, 0, length);
+                                    if (!valid || (required && login == null))
+                                    {
+                                        rejection = "Inspection failed";
+                                        return;
+                                    }
+                                    Login = login;
+                                    BeginRegistration(stopping);
+                                    continue;
+                                }
+                            }
+                        }
                         bufferTaken = Protocol.Dispatch(this, buffer, length);
                     }
                     catch (Exception e)
@@ -107,9 +145,29 @@ sealed class Peer(WebSocket ws, IPAddress ip, BatchingStream? stream)
     }
 
     // A socket that never introduces itself is dropped.
-    async Task DropIfUnregisteredAsync()
+    void BeginRegistration(CancellationToken stopping)
     {
-        await Task.Delay(Config.RegistrationTimeoutMs);
+        Send(Protocol.GetAddr);
+        awaitingInspection = false;
+        _ = DropIfUnregisteredAsync(stopping);
+    }
+
+    async Task InspectionDeadlineAsync(CancellationToken stopping)
+    {
+        try { await Task.Delay(required ? 10000 : 1000, stopping); }
+        catch (OperationCanceledException) { return; }
+        lock (inspectionGate)
+        {
+            if (!awaitingInspection || rejection != null || stopping.IsCancellationRequested) return;
+            if (required) ws.Abort();
+            else BeginRegistration(stopping);
+        }
+    }
+
+    async Task DropIfUnregisteredAsync(CancellationToken stopping)
+    {
+        try { await Task.Delay(Config.RegistrationTimeoutMs, stopping); }
+        catch (OperationCanceledException) { return; }
         if (Address == null && IsOpen)
         {
             Log.Debug($"Registration timeout, dropping socket ({ip})");

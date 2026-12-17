@@ -86,6 +86,8 @@ After a certificate renewal, run `kill -HUP <pid>`.
 
 ## Configuration
 
+RAWWS login is disabled by default. For `inspection_mode`, `users.json`, and persistent SMLA reservations, see [the inspection protocol](INSPECTION_TO_CONNECT.MD).
+
 All settings are in `config.json`. The server looks for it in this order:
 
 1. `CoreServer --config /path/to/config.json`

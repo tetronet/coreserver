@@ -16,6 +16,7 @@ static class Config
     public static string Path { get; private set; } = "";
 
     // === ADDRESS OF THIS SERVER (MUST BE A SINGLE BLOCK FOR A CORESERVER) ===
+    public static string InspectionMode { get; private set; } = "off";
     public static string LocalAddress { get; private set; } = "";
     public static string[] LocalBlocks { get; private set; } = [];
     // how many digits are generated for slaves
@@ -24,6 +25,7 @@ static class Config
     // === NETWORK ===
     public static int Port { get; private set; }
     // environment variable CORESERVER_TLS=0 turns TLS off whatever the file says (handy for local tests)
+    public static System.Net.IPAddress[] TlsListenAddresses { get; private set; } = [];
     public static bool UseTls { get; private set; }
     public static string TlsKeyPath { get; private set; } = "";
     public static string TlsCertPath { get; private set; } = "";
@@ -88,10 +90,12 @@ static class Config
 
         Validate(s);
 
+        InspectionMode = s.InspectionMode;
         LocalAddress = s.LocalAddress;
         LocalBlocks = s.LocalAddress.Split('-');
         SmlaLength = s.SmlaLength;
         Port = s.Port;
+        TlsListenAddresses = s.TlsListenAddresses.Select(System.Net.IPAddress.Parse).ToArray();
         UseTls = s.UseTls && Environment.GetEnvironmentVariable("CORESERVER_TLS") != "0";
         TlsKeyPath = s.TlsKeyPath;
         TlsCertPath = s.TlsCertPath;
@@ -187,12 +191,17 @@ static class Config
         var errors = new List<string>();
         void Check(bool ok, string message) { if (!ok) errors.Add(message); }
 
+        Check(s.InspectionMode is "off" or "optional" or "required", "inspection_mode must be off, optional or required");
         bool addressOk = s.LocalAddress is { Length: > 0 }
             && s.LocalAddress.Split('-').All(b => b.Length is > 0 and <= 16 && b.All(char.IsAsciiDigit));
         Check(addressOk, "local_address must be digit blocks like \"7\"");
         // the registry is an array of 10^smla_length entries (8 bytes each)
         Check(s.SmlaLength is >= 1 and <= 7, "smla_length must be 1..7");
         Check(s.Port is >= 1 and <= 65535, "port must be 1..65535");
+        Check(s.TlsListenAddresses.All(value => System.Net.IPAddress.TryParse(value, out var ip)
+            && !System.Net.IPAddress.IsLoopback(ip) && !ip.IsIPv4MappedToIPv6
+            && !ip.Equals(System.Net.IPAddress.Any) && !ip.Equals(System.Net.IPAddress.IPv6Any)),
+            "tls_listen_addresses must contain concrete non-loopback IP addresses");
         if (s.UseTls)
         {
             Check(!string.IsNullOrWhiteSpace(s.TlsKeyPath), "tls_key_path is empty but use_tls is true");
@@ -245,10 +254,12 @@ sealed class ConfigException(string message) : Exception(message);
 // The file's contents. The values here are the defaults (used for missing keys and for a new file).
 sealed class Settings
 {
+    public string InspectionMode { get; set; } = "off";
     public string LocalAddress { get; set; } = "7";
     public int SmlaLength { get; set; } = 3;
 
     public int Port { get; set; } = 3000;
+    public string[] TlsListenAddresses { get; set; } = [];
     public bool UseTls { get; set; } = true;
     public string TlsKeyPath { get; set; } = "/etc/letsencrypt/live/data-set.su/privkey.pem";
     public string TlsCertPath { get; set; } = "/etc/letsencrypt/live/data-set.su/fullchain.pem";
@@ -293,10 +304,12 @@ static class SettingsJson
 
     static readonly Field[] Fields =
     [
+        Str("inspection_mode", s => s.InspectionMode, (s, v) => s.InspectionMode = v),
         Str("local_address", s => s.LocalAddress, (s, v) => s.LocalAddress = v),
         Int("smla_length", s => s.SmlaLength, (s, v) => s.SmlaLength = v),
 
         Int("port", s => s.Port, (s, v) => s.Port = v),
+        StrArray("tls_listen_addresses", s => s.TlsListenAddresses, (s, v) => s.TlsListenAddresses = v),
         Bool("use_tls", s => s.UseTls, (s, v) => s.UseTls = v),
         Str("tls_key_path", s => s.TlsKeyPath, (s, v) => s.TlsKeyPath = v),
         Str("tls_cert_path", s => s.TlsCertPath, (s, v) => s.TlsCertPath = v),
