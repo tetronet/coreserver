@@ -103,6 +103,7 @@ The main settings:
 |---|---|---|
 | `local_address` | | address of this network, digits only (a single block if you use ICSP) |
 | `smla_length` | `3` | how many digits are generated for client addresses (1..7) |
+| `rawws_enabled` | `true` | enable the RAWWS WebSocket listener |
 | `port` | `3000` | WebSocket port |
 | `use_tls`, `tls_key_path`, `tls_cert_path` | | `wss://` directly, or `false` behind a reverse proxy that handles TLS |
 | `max_clients`, `max_clients_per_ip` | `2000`, `50` | connection limits (raise the per-IP limit behind a proxy) |
@@ -114,6 +115,29 @@ The main settings:
 
 Every other setting (queues, timeouts, ICSP intervals) is described in the comments of the generated
 `config.json`.
+
+## LL-CIoCIL-mini client lines over UDP
+
+The UDP listener starts when `ll_ciocil_mini_enabled` is `true` (default) and `ll_udp_port` is nonzero.
+It binds to `ll_udp_address` (default `127.0.0.1`). For LL-only access, set `rawws_enabled` to `false`.
+Each datagram contains one packet from [LL-CIoCIL-mini.odt](LL-CIoCIL-mini.odt). UDP and RAWWS
+share the SMLA address pool and client limits. LL keep-alives use `heartbeat_seconds` and the
+server releases a silent endpoint after four intervals.
+
+On glibc Linux (x64 or Arm64), `ll_udp_linux_batching` (default `true`) receives ready datagrams with
+`recvmmsg` and sends LL-to-LL forwards with `sendmmsg`. Batches contain at most 32 datagrams
+and are sent without waiting for more traffic. Set it to `false` to use the portable UDP path.
+
+`ll_udp_mtu` (default 1400) limits data and metadata individually in both directions. The
+complete packet must also fit in a UDP datagram. Query type and metadata sent to LL clients must
+be ASCII. When a RAWWS packet without `max_hops` goes to a local LL client, it gets the maximum
+LL hop count.
+
+`ll_auth_mode` controls LL clients independently of RAWWS `inspection_mode`. With `off` (default),
+clients can send Connect immediately. `optional` also accepts LL-auth, and `required` requires
+successful LL-auth before Connect. Both authentication methods share `users.json` and SMLA
+reservations. LL-auth carries the password in cleartext inside UDP, so use a trusted network or
+an encrypted tunnel. WebSocket TLS does not cover this listener.
 
 ## Linking two core servers
 

@@ -203,15 +203,22 @@ static class DataTransmission
             return false;
         }
 
+        var destination = Router.FindLocal(receiver[..receiverLength]);
+        if (destination is LlUdpPeer ll)
+        {
+            var source = fromLength >= 0 ? from[..fromLength] : sender.Address.AsSpan();
+            IcspBridge.FromJson(msg, in info, receiver[..receiverLength], source, hops, ll);
+            return false;
+        }
+        if (destination is not Peer peer) return false;
+
         Edit? hopsEdit = null;
         if (hops is double hv && !TryWriteInPlace(msg[info.HopsStart..info.HopsEnd], hv - 1))
         {
             hopsEdit = new Edit(info.HopsStart, info.HopsEnd, FormatNumber(hv - 1)); // e.g. "1e9", doesn't fit
         }
 
-        var destination = Router.FindLocal(receiver[..receiverLength]);
-        if (destination == null) return false;
-        if (!destination.CanAcceptPacket(length))
+        if (!peer.CanAcceptPacket(length))
         {
             Log.Debug($"Send queue of {destination.Address} is overloaded, packet dropped");
             return false;
@@ -222,11 +229,11 @@ static class DataTransmission
         // buffer in someone's queue (that multiplied real queue memory by up to ~80x).
         if (fromEdit == null && hopsEdit == null && length * 2 >= buffer.Length && IsCompactEnvelope(msg, dataStart, dataEnd))
         {
-            destination.SendPacket(new Outgoing(buffer, length, Pooled: true));
+            peer.SendPacket(new Outgoing(buffer, length, Pooled: true));
             return true;
         }
 
-        destination.SendPacket(Build(msg, dataStart, dataEnd, fromEdit, hopsEdit));
+        peer.SendPacket(Build(msg, dataStart, dataEnd, fromEdit, hopsEdit));
         return false;
     }
 

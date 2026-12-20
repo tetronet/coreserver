@@ -17,6 +17,14 @@ static class Config
 
     // === ADDRESS OF THIS SERVER (MUST BE A SINGLE BLOCK FOR A CORESERVER) ===
     public static string InspectionMode { get; private set; } = "off";
+    public static bool RawwsEnabled { get; private set; }
+    public static bool LlCiocilMiniEnabled { get; private set; }
+    public static bool LlUdpEnabled => LlCiocilMiniEnabled && LlUdpPort != 0;
+    public static int LlUdpPort { get; private set; }
+    public static System.Net.IPAddress LlUdpAddress { get; private set; } = System.Net.IPAddress.Loopback;
+    public static string LlAuthMode { get; private set; } = "off";
+    public static int LlUdpMtu { get; private set; }
+    public static bool LlUdpLinuxBatching { get; private set; }
     public static string LocalAddress { get; private set; } = "";
     public static string[] LocalBlocks { get; private set; } = [];
     // how many digits are generated for slaves
@@ -91,12 +99,19 @@ static class Config
         Validate(s);
 
         InspectionMode = s.InspectionMode;
+        RawwsEnabled = s.RawwsEnabled;
+        LlCiocilMiniEnabled = s.LlCiocilMiniEnabled;
+        LlUdpPort = s.LlUdpPort;
+        LlUdpAddress = System.Net.IPAddress.Parse(s.LlUdpAddress);
+        LlAuthMode = s.LlAuthMode;
+        LlUdpMtu = s.LlUdpMtu;
+        LlUdpLinuxBatching = s.LlUdpLinuxBatching;
         LocalAddress = s.LocalAddress;
         LocalBlocks = s.LocalAddress.Split('-');
         SmlaLength = s.SmlaLength;
         Port = s.Port;
         TlsListenAddresses = s.TlsListenAddresses.Select(System.Net.IPAddress.Parse).ToArray();
-        UseTls = s.UseTls && Environment.GetEnvironmentVariable("CORESERVER_TLS") != "0";
+        UseTls = RawwsEnabled && s.UseTls && Environment.GetEnvironmentVariable("CORESERVER_TLS") != "0";
         TlsKeyPath = s.TlsKeyPath;
         TlsCertPath = s.TlsCertPath;
         MaxSendQueuePackets = s.MaxSendQueuePackets;
@@ -192,9 +207,15 @@ static class Config
         void Check(bool ok, string message) { if (!ok) errors.Add(message); }
 
         Check(s.InspectionMode is "off" or "optional" or "required", "inspection_mode must be off, optional or required");
+        Check(s.LlUdpPort is >= 0 and <= 65535, "ll_udp_port must be 0..65535 (0 disables UDP)");
+        Check(System.Net.IPAddress.TryParse(s.LlUdpAddress, out _), "ll_udp_address must be an IP address");
+        Check(s.LlAuthMode is "off" or "optional" or "required", "ll_auth_mode must be off, optional or required");
+        Check(s.LlUdpMtu is > 0 and <= LlPacket.MaxDatagram, "ll_udp_mtu must be 1..65507");
         bool addressOk = s.LocalAddress is { Length: > 0 }
             && s.LocalAddress.Split('-').All(b => b.Length is > 0 and <= 16 && b.All(char.IsAsciiDigit));
         Check(addressOk, "local_address must be digit blocks like \"7\"");
+        Check(!s.LlCiocilMiniEnabled || s.LlUdpPort == 0 || s.LocalAddress.Length + 1L + s.SmlaLength <= byte.MaxValue,
+            "local_address with the SMLA suffix must fit in 255 bytes for LL-CIoCIL-mini");
         // the registry is an array of 10^smla_length entries (8 bytes each)
         Check(s.SmlaLength is >= 1 and <= 7, "smla_length must be 1..7");
         Check(s.Port is >= 1 and <= 65535, "port must be 1..65535");
@@ -202,7 +223,7 @@ static class Config
             && !System.Net.IPAddress.IsLoopback(ip) && !ip.IsIPv4MappedToIPv6
             && !ip.Equals(System.Net.IPAddress.Any) && !ip.Equals(System.Net.IPAddress.IPv6Any)),
             "tls_listen_addresses must contain concrete non-loopback IP addresses");
-        if (s.UseTls)
+        if (s.RawwsEnabled && s.UseTls)
         {
             Check(!string.IsNullOrWhiteSpace(s.TlsKeyPath), "tls_key_path is empty but use_tls is true");
             Check(!string.IsNullOrWhiteSpace(s.TlsCertPath), "tls_cert_path is empty but use_tls is true");
@@ -255,6 +276,13 @@ sealed class ConfigException(string message) : Exception(message);
 sealed class Settings
 {
     public string InspectionMode { get; set; } = "off";
+    public bool RawwsEnabled { get; set; } = true;
+    public bool LlCiocilMiniEnabled { get; set; } = true;
+    public int LlUdpPort { get; set; }
+    public string LlUdpAddress { get; set; } = "127.0.0.1";
+    public string LlAuthMode { get; set; } = "off";
+    public int LlUdpMtu { get; set; } = 1400;
+    public bool LlUdpLinuxBatching { get; set; } = true;
     public string LocalAddress { get; set; } = "7";
     public int SmlaLength { get; set; } = 3;
 
@@ -305,6 +333,13 @@ static class SettingsJson
     static readonly Field[] Fields =
     [
         Str("inspection_mode", s => s.InspectionMode, (s, v) => s.InspectionMode = v),
+        Bool("rawws_enabled", s => s.RawwsEnabled, (s, v) => s.RawwsEnabled = v),
+        Bool("ll_ciocil_mini_enabled", s => s.LlCiocilMiniEnabled, (s, v) => s.LlCiocilMiniEnabled = v),
+        Int("ll_udp_port", s => s.LlUdpPort, (s, v) => s.LlUdpPort = v),
+        Str("ll_udp_address", s => s.LlUdpAddress, (s, v) => s.LlUdpAddress = v),
+        Str("ll_auth_mode", s => s.LlAuthMode, (s, v) => s.LlAuthMode = v),
+        Int("ll_udp_mtu", s => s.LlUdpMtu, (s, v) => s.LlUdpMtu = v),
+        Bool("ll_udp_linux_batching", s => s.LlUdpLinuxBatching, (s, v) => s.LlUdpLinuxBatching = v),
         Str("local_address", s => s.LocalAddress, (s, v) => s.LocalAddress = v),
         Int("smla_length", s => s.SmlaLength, (s, v) => s.SmlaLength = v),
 

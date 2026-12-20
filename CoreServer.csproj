@@ -4,6 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>CoreServer</RootNamespace>
 
     <!-- === tuned for a small VPS (1 core / 1 GB) === -->
@@ -24,6 +25,7 @@
   <!-- config.json goes next to the exe for local runs, but NOT into publish output:
        a deploy must never overwrite the settings on the server (a missing file is created with defaults) -->
   <ItemGroup>
+    <PackageReference Include="System.IO.Hashing" Version="10.0.5" />
     <Content Remove="users.json;smla-bindings.json" />
     <Content Update="config.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
   </ItemGroup>

@@ -21,6 +21,15 @@ if (Math.Pow(10, Config.SmlaLength) < Config.MaxClients)
     Log.Error($"WARNING: only {Math.Pow(10, Config.SmlaLength)} slave addresses exist but MaxClients is {Config.MaxClients}");
 }
 
+if (!Config.RawwsEnabled)
+{
+    var background = Host.CreateApplicationBuilder(args);
+    ConfigureHost(background);
+    Log.Info($"Core server {Config.LocalAddress}: RAWWS disabled, config: {Config.Path}");
+    await RunServerAsync(background.Build());
+    return 0;
+}
+
 if (Config.UseTls)
 {
     try
@@ -36,8 +45,7 @@ if (Config.UseTls)
 }
 
 var builder = WebApplication.CreateSlimBuilder(args);
-builder.Logging.SetMinimumLevel(LogLevel.Warning);
-builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(2));
+ConfigureHost(builder);
 // Small kernel send buffers (accepted sockets inherit them from the listener): otherwise the OS
 // auto-grows them to megabytes, the send loop never sees backpressure and a slow peer's packets
 // wait there for seconds, out of reach of MaxQueueDelayMs.
@@ -80,8 +88,6 @@ builder.WebHost.ConfigureKestrel(kestrel =>
 
 var app = builder.Build();
 var stopping = app.Lifetime.ApplicationStopping;
-_ = Inspection.ReloadAsync(stopping);
-IcspNet.Start(stopping);
 
 // the WebSocket gets a BatchingStream under it, so the send loop can write many messages at once
 app.Use((context, next) =>
@@ -135,5 +141,20 @@ app.Run(async context =>
 });
 
 Log.Info($"Core server {Config.LocalAddress} listening on port {Config.Port} ({(Config.UseTls ? "wss" : "ws")}), config: {Config.Path}");
-await app.RunAsync();
+await RunServerAsync(app);
 return 0;
+
+static void ConfigureHost(IHostApplicationBuilder builder)
+{
+    builder.Logging.SetMinimumLevel(LogLevel.Warning);
+    builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(2));
+    if (Config.LlUdpEnabled) builder.Services.AddHostedService<LlUdp>();
+}
+
+static async Task RunServerAsync(IHost host)
+{
+    var stopping = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
+    _ = Inspection.ReloadAsync(stopping);
+    IcspNet.Start(stopping);
+    await host.RunAsync();
+}

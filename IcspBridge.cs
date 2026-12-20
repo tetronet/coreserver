@@ -23,17 +23,15 @@ namespace CoreServer;
 // Strings are carried as UTF-8 (plain ASCII stays ASCII), so e.g. Cyrillic file names in metadata survive.
 static class IcspBridge
 {
-    // === RAWWS -> ICSP ===
-    // receiver is not in our network; source is the checked sender address. hops = max_hops as
-    // received (already checked to be a positive integer), null if absent.
+    // RAWWS -> binary transport. hops is the received max_hops (a positive integer), or null if absent.
     public static void FromJson(ReadOnlySpan<byte> msg, in DataTransmission.Packet p,
-                                ReadOnlySpan<char> receiver, ReadOnlySpan<char> source, double? hops)
+                                ReadOnlySpan<char> receiver, ReadOnlySpan<char> source, double? hops, LlUdpPeer? local = null)
     {
         // Max Hops is mandatory in ICSP, so a packet without it stays in our network.
-        if (hops is not double h || h - 1 > ushort.MaxValue) return;
+        if ((hops == null && local == null) || hops > ushort.MaxValue + 1d) return;
         if (receiver.Length > 255 || source.Length > 255) return;
-        var link = Router.FindRemote(receiver);
-        if (link == null)
+        var link = local == null ? Router.FindRemote(receiver) : null;
+        if (local == null && link == null)
         {
             SendUnknownNetwork(source);
             return;
@@ -54,7 +52,7 @@ static class IcspBridge
         // unescaped text is never longer than its raw JSON token, decoded base64 is 3/4 of it
         int bound = Icsp.HeaderBytes + 2 + 1 + receiver.Length + 1 + source.Length + 1 + type.Length
                   + 4 + 1 + 8 + 8 + 2 + payload.Length / 4 * 3 + 3 + 2 + meta.Length;
-        if (!link.CanAcceptPacket(bound))
+        if (link != null && !link.CanAcceptPacket(bound))
         {
             Log.Debug($"ICSP: send queue to {link.Name} is full, packet dropped");
             return;
@@ -62,7 +60,7 @@ static class IcspBridge
 
         byte[] buffer = ArrayPool<byte>.Shared.Rent(bound);
         var w = new Icsp.Writer(buffer) { Position = Icsp.HeaderBytes };
-        w.U16((ushort)(h - 1));
+        w.U16(hops is double h ? (ushort)(h - 1) : ushort.MaxValue);
         w.ShortAscii(receiver);
         w.ShortAscii(source);
         int at = w.Position++;
@@ -90,7 +88,14 @@ static class IcspBridge
         w.Position += n;
 
         Icsp.WriteHeader(buffer, Icsp.Transmit, w.Position);
-        link.SendPacket(new Outgoing(buffer, w.Position, Pooled: true));
+        if (link != null)
+            link.SendPacket(new Outgoing(buffer, w.Position, Pooled: true));
+        else
+        {
+            if (Icsp.TryParseTransmit(buffer.AsSpan(0, w.Position), out var packet))
+                local!.Send(in packet, receiver, packet.Hops);
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
         return;
 
     bad:
@@ -284,13 +289,59 @@ static class IcspBridge
         next.SendPacket(new Outgoing(buffer, frame.Length, Pooled: true));
     }
 
+    public static void FromLl(in Icsp.TransmitView packet, ReadOnlySpan<char> receiver, ReadOnlySpan<char> source)
+    {
+        if (packet.Hops == 0)
+        {
+            SendHopsExpired(source, packet.QueryType, packet.ConnectionId);
+            return;
+        }
+        ushort hops = (ushort)(packet.Hops - 1);
+        if (Router.IsLocal(receiver))
+        {
+            DeliverLocal(in packet, receiver, hops);
+            return;
+        }
+        var link = Router.FindRemote(receiver);
+        if (link == null)
+        {
+            SendUnknownNetwork(source);
+            return;
+        }
+        int length = Icsp.HeaderBytes + 30 + receiver.Length + source.Length + packet.QueryType.Length
+                   + packet.Data.Length + packet.Metadata.Length;
+        if (!link.CanAcceptPacket(length)) return;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
+        var w = new Icsp.Writer(buffer) { Position = Icsp.HeaderBytes };
+        w.U16(hops);
+        w.ShortAscii(receiver);
+        w.ShortAscii(source);
+        w.U8((byte)packet.QueryType.Length);
+        w.Bytes(packet.QueryType);
+        w.U32(packet.ConnectionId);
+        w.U8(packet.IsLast ? Icsp.True : Icsp.False);
+        w.U64(packet.PacketNo);
+        w.U64(packet.MessageId);
+        w.U16((ushort)packet.Data.Length);
+        w.Bytes(packet.Data);
+        w.U16((ushort)packet.Metadata.Length);
+        w.Bytes(packet.Metadata);
+        Icsp.WriteHeader(buffer, Icsp.Transmit, w.Position);
+        link.SendPacket(new Outgoing(buffer, w.Position, Pooled: true));
+    }
+
     static void DeliverLocal(in Icsp.TransmitView t, ReadOnlySpan<char> receiver, ushort hops)
     {
-        var peer = Router.FindLocal(receiver);
-        if (peer == null) return;
+        var destination = Router.FindLocal(receiver);
+        if (destination == null) return;
         Span<char> source = stackalloc char[t.Source.Length];
         if (!t.Source.IsEmpty && !ToAddress(t.Source, source)) return;
-        source = source[..t.Source.Length];
+        if (destination is LlUdpPeer ll)
+        {
+            ll.Send(in t, receiver, hops);
+            return;
+        }
+        if (destination is not Peer peer) return;
 
         int bound = 400 + 4 * (receiver.Length + source.Length) + 6 * (t.QueryType.Length + t.Metadata.Length)
                   + Base64.GetMaxEncodedToUtf8Length(t.Data.Length);
@@ -330,7 +381,7 @@ static class IcspBridge
     }
 
     // ASCII digit blocks joined by '-' ("7-850-1") -> chars. False for anything else.
-    static bool ToAddress(ReadOnlySpan<byte> ascii, Span<char> dst)
+    public static bool ToAddress(ReadOnlySpan<byte> ascii, Span<char> dst)
     {
         if (ascii.IsEmpty || ascii[0] == '-' || ascii[^1] == '-') return false;
         for (int i = 0; i < ascii.Length; i++)

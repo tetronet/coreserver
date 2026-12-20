@@ -111,10 +111,11 @@ static class Icsp
     }
 
     // Reads fields one after another; any read past the end turns Ok off and returns zeros.
-    ref struct Cursor(ReadOnlySpan<byte> rest)
+    public ref struct Cursor(ReadOnlySpan<byte> rest)
     {
         ReadOnlySpan<byte> rest = rest;
         public bool Ok = true;
+        public int Remaining => rest.Length;
 
         public ReadOnlySpan<byte> Take(int n)
         {

@@ -10,7 +10,7 @@ namespace CoreServer;
 static class Registry
 {
     static readonly int space = (int)Math.Pow(10, Config.SmlaLength);
-    static readonly Peer?[] slots = new Peer?[space];
+    static readonly ILocalPeer?[] slots = new ILocalPeer?[space];
     static readonly Dictionary<IPAddress, int> perIp = new();
     static readonly Lock gate = new();
     static int clients;
@@ -74,7 +74,7 @@ static class Registry
     }
 
     // slave = the digits of the slave block, e.g. "850"
-    public static Peer? FindSlave(ReadOnlySpan<char> slave)
+    public static ILocalPeer? FindSlave(ReadOnlySpan<char> slave)
     {
         if (slave.Length != Config.SmlaLength) return null;
         return Volatile.Read(ref slots[SlotOf(slave)]);
@@ -113,7 +113,7 @@ static class Registry
 
     // === addresses ===
     // Picks and registers a free random slave address, or returns null if (practically) none is left.
-    public static string? TryAllocate(Peer peer)
+    public static string? TryAllocate(ILocalPeer peer)
     {
         lock (gate)
         {
@@ -136,7 +136,7 @@ static class Registry
     }
 
     // Registers a requested slave address (Addresses.IsSlave) unless somebody else is online under it (no hijacking).
-    public static bool TryClaim(Peer peer, string address)
+    public static bool TryClaim(ILocalPeer peer, string address, bool reserve = false)
     {
         int slot = SlotOf(address.AsSpan(address.Length - Config.SmlaLength));
         lock (gate)
@@ -145,19 +145,20 @@ static class Registry
             if (peer.Login != null && byLogin.TryGetValue(peer.Login, out var saved) && saved != address) return false;
             var holder = slots[slot];
             if (holder != null && holder != peer && holder.IsOpen) return false;
+            if (reserve && peer.Login is string name && !byLogin.ContainsKey(name) && !Bind(name, address)) return false;
             Register(peer, address, slot);
             return true;
         }
     }
 
-    static void Register(Peer peer, string address, int slot)
+    static void Register(ILocalPeer peer, string address, int slot)
     {
         peer.SetAddress(address, slot);
         Volatile.Write(ref slots[slot], peer); // publishes the peer's address fields too
     }
 
     // Frees the peer's address, but only if it still belongs to this peer.
-    public static void Release(Peer peer)
+    public static void Release(ILocalPeer peer)
     {
         if (peer.Address != null) Interlocked.CompareExchange(ref slots[peer.Slot], null, peer);
     }

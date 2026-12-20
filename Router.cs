@@ -7,7 +7,7 @@ static class Router
     public static bool IsLocal(ReadOnlySpan<char> receiver) => Addresses.HasPrefix(receiver, Config.LocalAddress);
 
     // One of our slaves. receiver must be digit blocks.
-    public static Peer? FindLocal(ReadOnlySpan<char> receiver)
+    public static ILocalPeer? FindLocal(ReadOnlySpan<char> receiver)
     {
         string local = Config.LocalAddress;
         if (receiver.Length <= local.Length || !Addresses.HasPrefix(receiver, local))

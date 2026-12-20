@@ -6,7 +6,7 @@ using System.Text;
 namespace CoreServer;
 
 // One connected device: receive loop, registration and its own send queue.
-sealed class Peer(WebSocket ws, IPAddress ip, BatchingStream? stream)
+sealed class Peer(WebSocket ws, IPAddress ip, BatchingStream? stream) : ILocalPeer
 {
     readonly SendQueue queue = new();
 
