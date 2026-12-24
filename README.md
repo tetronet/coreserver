@@ -85,8 +85,6 @@ After a certificate renewal, run `kill -HUP <pid>`.
 
 ## Configuration
 
-RAWWS login is disabled by default. For `inspection_mode`, `users.json`, and persistent SMLA reservations, see [the inspection protocol](INSPECTION_TO_CONNECT.MD).
-
 All settings are in `config.json`. The server looks for it in this order:
 
 1. `CoreServer --config /path/to/config.json`
@@ -114,6 +112,36 @@ The main settings:
 
 Every other setting (queues, timeouts, ICSP intervals) is described in the comments of the generated
 `config.json`.
+
+### RAWWS login and address reservations
+
+Set `inspection_mode` to `off` (default), `optional` or `required`. Use WSS for remote logins and keep credentials out of logs. With `use_tls` enabled and a nonempty `tls_listen_addresses`, CoreServer listens for WSS on the listed interfaces and for plain WS on `127.0.0.1` on the same port. Without a list, WSS listens on all interfaces.
+
+| Mode | First server frame | If the client stays silent |
+| --- | --- | --- |
+| `off` | `["get-addr"]` | Normal registration timeout |
+| `optional` | `["inspection-recommended"]` | Guest registration after one second |
+| `required` | `["inspection-required"]` | Connection aborted after ten seconds |
+
+The server treats a TCP peer at `127.0.0.1`, including its IPv4-mapped form, as optional even in required mode. This also applies to a reverse proxy connecting from that address. IPv6 loopback follows the configured mode.
+
+For either inspection prompt, send one text frame containing `{"inspected":{"login":"line-01","password":"example-only"}}`. A guest may send `["no-inspection"]` in optional mode. Successful login or an accepted refusal leads to `["get-addr"]`. Invalid credentials, an unexpected frame or a refusal in required mode close the WebSocket with code 1008. Wait for `get-addr` before sending `["self-addr","0"]` to request an SMLA or `["self-addr","7-042"]` to request a specific address. Continue with the device type exchange.
+
+### Shared user database
+
+When either RAWWS inspection or LL-auth is optional or required, place `users.json` next to the active `config.json` before startup. Use an array of unique, case-sensitive logins with nonempty passwords. An empty array is valid. Restrict access to the directory because this file stores plaintext passwords.
+
+```json
+[
+  {"login":"line-01","password":"replace-with-a-secret"}
+]
+```
+
+CoreServer rereads `users.json` every 15 seconds. Replace the file atomically. A successful reload affects future logins. An unreadable or invalid update leaves the last valid list in use. Existing sessions continue. Restart CoreServer to change the authentication modes.
+
+An authenticated SMLA request reserves an address for the login across RAWWS and LL, including after restart. Guests receive temporary addresses. A login without a reservation can explicitly claim a free address for that connection. A reserved address remains assigned to its owner even after removal from `users.json`. A second connection cannot claim it while the first is active.
+
+CoreServer creates `smla-bindings.json` next to the active configuration. Give the service permission to create and replace files there, keep a backup and use one process per bindings directory. Invalid bindings prevent startup.
 
 ## LL-CIoCIL-mini client lines over UDP
 
@@ -153,10 +181,9 @@ The RIO options below are local to Windows Registered I/O. They do not change th
 An empty RX queue, low receive depth, control traffic, a bridge send, maintenance or shutdown
 can commit a smaller group. CRC verification and in-place forwarding stay enabled.
 For clients sharing the server CPU, try `ll_udp_rio_wait = "yield"` and `ll_udp_rio_spin_us = 20`.
-Measure on your own host before changing dedicated CPU settings. See [profiling notes](LL_UDP_PROFILE.md).
+Measure on your own host before changing dedicated CPU settings.
 
-See [the single-core benchmark](../LlUdpBench/README.md) for CPU affinity, packet sizes
-and test settings. Large loopback packets are unsuitable for typical physical MTUs.
+Large loopback packets are unsuitable for typical physical MTUs.
 
 Portable I/O defaults to sequential forwarding (`ll_udp_workers = 0`, `ll_udp_receives = 1`).
 Set 1–8 workers to enable bounded queues and select 1, 2, 4 or 8 pending receives.
@@ -166,7 +193,7 @@ Control traffic waits for earlier forwards before changing a session.
 
 `ll_udp_diagnostics` (default `false`) enables shutdown totals for data frames, local forwards,
 successful local sends, lock timing, queue depth and Linux batching. Send errors are counted
-by socket error code even with diagnostics off. See the [loopback benchmark](../LlUdpBench/README.md).
+by socket error code even with diagnostics off.
 
 `ll_udp_mtu` (default 1400) limits data and metadata individually in both directions. The
 complete packet must also fit in a UDP datagram. Query type and metadata sent to LL clients must
@@ -197,6 +224,7 @@ a trusted network, set `ll_udp_port` to a different nonzero port.
   "ll_udp_address": "127.0.0.1",
   "ll_udp_port": 0,
   "ll_dtls_port": 6443,
+  "ll_udp_mtu": 60000,
   "ll_dtls_psks": {
     "device-01": "<64 hexadecimal digits>"
   },
@@ -208,24 +236,52 @@ CoreServer rereads `ll_dtls_psks` every 15 seconds while the DTLS listener is en
 handshakes use the updated keys once the reload succeeds. Established sessions continue with
 their negotiated traffic keys.
 
-With `ll_auth_mode` set to `required`, create `users.json` beside `config.json`. Replace the password
-placeholder and provision that password separately from the transport PSK.
-
-```json
-[
-  { "login": "line-01", "password": "<client LL-auth password>" }
-]
-```
+For this example, use the `line-01` entry from [the shared user database](#shared-user-database).
+Provision the LL-auth password separately from the transport PSK.
 
 1. Point the client at `127.0.0.1:6443` for this example. Select DTLS 1.3 and
    `TLS_AES_128_GCM_SHA256`. Supply `device-01` as the external PSK identity and decode the server's
    64 hex digits into the 32-byte PSK. This setup can operate without certificates.
 2. Wait for the DTLS handshake to succeed. Then send LL-auth with the `line-01` credentials inside
    a DTLS application datagram and wait for `AuthOk`.
-3. Send the LL Connect packet over the same DTLS session and wait for its response. Carry each
-   subsequent LL packet, including keep-alives and Disconnect, in one DTLS application datagram.
+3. Send the LL Connect packet over the same DTLS session and wait for its response. Send each client LL packet in one DTLS application datagram.
 
-See the [LL DTLS transport profile](LL_DTLS.md) for limits, key rotation, and shutdown behavior.
+The client supplies its case-sensitive PSK identity in ClientHello. Use 1–128 printable ASCII characters without spaces. The PSK stays on both endpoints. To rotate a key, add a fresh identity and key, wait for the reload, reconnect the client, then remove the old entry. Keep at least one key while DTLS is enabled. Invalid updates preserve the previous set. Restart to change the listener address or port.
+
+For orderly shutdown, send LL Disconnect, wait for the response and send DTLS `close_notify`. Reconnect with a fresh handshake and repeat any required LL-auth.
+
+#### DTLS limits and failure behavior
+
+- CoreServer expires a pending handshake after 10 seconds. An idle DTLS session expires after four times `heartbeat_seconds` without an application datagram from the client. Sessions are associated with the client's remote IP address and UDP port.
+- For client uploads and legacy downloads, the secure listener advertises and applies `min(ll_udp_mtu, 15360)` separately to the data and metadata fields. The complete LL frame, including both fields and the header, must fit in 16,384 bytes and within the DTLS session's record limit. For Internet links, use smaller packets to avoid IP fragmentation along the path.
+- The protected port discards plaintext LL packets. Initial DTLS handshake metadata remains visible on the network. Every LL packet, including passwords carried by LL-auth, is application data sent after the handshake.
+- If a socket error stops the protected listener, the ordinary UDP listener continues serving when enabled. Restart CoreServer to restore the protected listener.
+
+#### Server-to-client fragmentation
+
+Offer the ALPN identifier `ll-ciocil-mini-frag-s2c/1` in the DTLS ClientHello only when the client can reassemble this format. The server enables fragmentation for the negotiated session if the peer's application record limit supports 1168 bytes. With no negotiated ALPN identifier, the legacy profile applies. The existing LL-auth, Connect, KeepAlive and Disconnect packets remain complete application datagrams. The Connect response still advertises the upstream LL MTU. Clients continue to send one complete LL frame per DTLS application datagram.
+
+On a negotiated session, the server sends LL Data frames of up to 1168 bytes as ordinary LL datagrams and splits larger frames into authenticated DTLS application records. When forwarding from RAWWS, the server accepts Data and Metadata up to `min(ll_udp_mtu, 60000)` bytes each, subject to the entire LL frame fitting in 65,507 bytes. The server serializes the complete LL Data frame first, including its existing CRC and routing fields. The extension carries those bytes in slices and does not alter their contents. Fragments carry no separate LL messages.
+
+All integers in a fragment header are unsigned and big-endian.
+
+| Byte offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 4 | ASCII `LLF1` |
+| 4 | 8 | Frame ID, starting at 1 and increasing for each fragmented frame in this DTLS session |
+| 12 | 2 | Total length of the complete LL frame |
+| 14 | 2 | Zero-based fragment index |
+| 16 | 1–1152 | Bytes of the LL frame at offset `index * 1152` |
+
+For example, a 2500-byte LL frame produces indices 0, 1 and 2 with payloads of 1152, 1152 and 196 bytes. Every fragment repeats the same frame ID and total length. A fragment occupies one DTLS application record and is sent separately. The 1168-byte application record budget leaves space for transport headers on common paths. The protocol does not discover the path MTU, acknowledge fragments or retransmit them.
+
+#### Reassembling fragments
+
+The DTLS receive adapter must reconstruct the original frame before handing it to the LL parser. Enable this only after negotiating the extension. Keep state per session and discard it on close or reconnect.
+
+1. Check the header and require `1168 < totalLength <= 65507`, `index < ceil(totalLength / 1152)` and exactly `min(1152, totalLength - index * 1152)` payload bytes.
+2. Copy slices into a bounded buffer at the indicated offsets. Track received indices, accept out-of-order delivery and ignore identical duplicates. Discard conflicting fragments and expire incomplete frames. A two-second deadline from the first fragment is suitable for the ModemAPI receiver.
+3. Once all slices arrive, verify the original LL prefix and CRC and deliver the frame once. Track recently completed IDs to suppress duplicates. A missing fragment prevents delivery of the entire frame.
 
 ## Linking two core servers
 
@@ -252,6 +308,72 @@ The key must be the same on both sides. Upgrade both ends of a TCP wire together
 new handshake. The existing `seckeys` format is compatible. To rotate a key, exchange a fresh random
 key over a trusted channel, update both configurations and restart both servers.
 
+## CableEncryption v1.6 over TCP
+
+The dialer opens the TCP connection and the acceptor receives it. Both use the wire PSK to authenticate fresh ephemeral ECDH shares. Each connection derives independent traffic keys for the two directions. The following format applies to TCP ICSP links.
+
+### Handshake
+
+All lengths in this document are in bytes. `||` denotes byte concatenation and `HMAC(key, message)` denotes HMAC-SHA256 with its full 32-byte output. Use the exact ASCII bytes of each quoted label, without quotation marks or a terminating zero byte.
+
+Each peer generates a fresh ECDH key pair on NIST P-256 (`secp256r1`) for the connection. A public share is `X || Y`, where each coordinate is an unsigned, fixed-width, 32-byte big-endian integer. The share is exactly 64 bytes. Validate the peer's public point on P-256 before deriving the ECDH secret.
+
+Let `C` be the dialer's share, `S` the acceptor's share, and `T = C || S`. The handshake messages have fixed sizes and follow one another directly on the TCP stream.
+
+| Step | Direction | Bytes | Wire contents |
+| --- | --- | ---: | --- |
+| Client hello | Dialer → acceptor | 96 | `C || HMAC(PSK, "CableEncryption v1.6 client hello" || C)` |
+| Server hello | Acceptor → dialer | 96 | `S || HMAC(PSK, "CableEncryption v1.6 server hello" || T)` |
+| Client finish | Dialer → acceptor | 32 | `HMAC(K_confirm, T)` |
+
+1. The acceptor verifies the client hello proof before initiating ECDH. CoreServer restricts incoming connections to the IP addresses of configured TCP wires. When multiple wires share the source IP, the acceptor selects the PSK whose proof matches.
+2. The acceptor derives the session keys and sends the server hello. The dialer verifies the server hello proof using its configured PSK and derives the same session keys.
+3. The dialer writes the client finish, then it can send encrypted records. The acceptor verifies the finish against the current transcript before sending or accepting ICSP records.
+
+Compare proofs in constant time. CoreServer closes the connection on handshake failure or when the handshake exceeds `icsp_timeout_ms` (10 seconds by default).
+
+#### Session key derivation
+
+`Z` is the raw P-256 ECDH shared secret, encoded as the 32-byte unsigned big-endian x-coordinate of the shared point, including any leading zero bytes. Both peers derive the same 96 bytes as follows.
+
+```text
+salt = SHA256(C || S)
+info = "CableEncryption v1.6 session keys"
+OKM  = HKDF-SHA256(IKM=Z, salt=salt, info=info, L=96)
+```
+
+| Offset in `OKM` | Bytes | Use |
+| ---: | ---: | --- |
+| 0 | 32 | AES-256-GCM key for dialer → acceptor |
+| 32 | 32 | AES-256-GCM key for acceptor → dialer |
+| 64 | 32 | `K_confirm`, the client finish HMAC key |
+
+The PSK is used for the hello proofs. CoreServer disposes of the ephemeral private key after deriving the session keys and clears its raw shared secret and temporary key material when it finishes using them.
+
+### Encrypted records
+
+Each record contains two AES-256-GCM outputs. Both use the traffic key for the direction of travel, a 16-byte authentication tag, and empty additional authenticated data.
+
+```text
+length ciphertext (4) || length tag (16) || body ciphertext (N) || body tag (16)
+```
+
+The length plaintext is `N` encoded as an unsigned 32-bit big-endian integer. `N` counts the body plaintext, including padding. The full wire record is `N + 36` bytes. The receiver authenticates the length before using it.
+
+The body plaintext is one complete ICSP frame followed by optional padding. The frame starts with its own unsigned 32-bit big-endian length `M`, which counts the ICSP type byte and payload. A valid body has `N >= 5`, `M >= 1`, and `4 + M <= N`. CoreServer passes the first `4 + M` bytes to ICSP and discards the remaining bytes. The sender appends a uniformly random count of 0 to 255 zero bytes for frame sizes below 1,024 bytes, measured before padding. Larger frames get zero bytes of padding.
+
+#### Nonces and receive behavior
+
+Each direction has its own unsigned 64-bit counter, initialized to zero after the handshake. The 12-byte nonce is four zero bytes followed by the current counter encoded as a big-endian integer. Consume one counter value for the length and the next for the body. The first record uses counter values `0` and `1`, the second uses `2` and `3`, and so on. Nonces are implicit on the wire.
+
+CoreServer closes the connection on an invalid length tag, a processed body with an invalid tag, or a malformed ICSP frame boundary. If an authenticated length announces a record larger than 4 MiB including its 36-byte overhead, CoreServer discards the body and its tag without decrypting them. It still consumes the body nonce so the next record starts at the correct counter value.
+
+### Security properties
+
+Later disclosure of the PSK alone does not reveal the traffic keys of recorded v1.6 sessions, assuming the ephemeral private keys and derived secrets stayed private. A party that obtains the PSK can authenticate new connections until both peers rotate it. The client finish binds the handshake to the fresh acceptor share, so replaying a prior exchange cannot establish a new ICSP session.
+
+An observer can see the handshake messages, endpoint addresses, connection timing, and traffic volumes. Record encryption hides the ICSP frame contents and the explicit record length fields. Padding varies the size of short records.
+
 ## I2P peering
 
 Set `"i2p_enabled": true` and start CoreServer. The server prints its public I2P address as soon as it loads or creates its identity. Exchange these public addresses over a
@@ -275,8 +397,8 @@ should be published for the target RID when cross-compiling.
 
 ## Exchanging TCP encryption keys
 
-A wire key is 32 bytes written as 64 hex digits. Anyone who has it can read and forge everything on that wire,
-so treat it like a password.
+A wire key is 32 bytes written as 64 hex digits. Anyone who has it can impersonate a peer in a new
+handshake, so treat it like a password.
 
 ### Getting a key
 
@@ -303,16 +425,14 @@ the project, or as screenshots that end up in a cloud photo gallery.
 
 ### Check that it arrived intact
 
-After sending, compare part of the key over a **different** channel. For example, read the first and last 8
-digits to each other on a voice call. If they match, nobody swapped the key on the way.
+Compare a SHA-256 fingerprint of the same 32 raw key bytes over a separate authenticated channel.
 
 ### After the exchange
 
 - Delete the message with the key from both devices, if the timer hasn't done it already.
 - Make `config.json` readable only by the server's user: `chmod 600 config.json`. The server warns if
   other users can read it.
-- If a key may have leaked, replace it with a new one on both sides right away. There is no forward secrecy:
-  with the key, someone who recorded old traffic on the wire can decrypt it too.
+- If a key may have leaked, replace it with a new one on both sides right away. A leaked PSK allows new connections until rotation. The ephemeral keys protect past v1.6 sessions if their secrets remained private.
 
 ## Debug logging
 
