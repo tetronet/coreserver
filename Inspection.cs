@@ -9,7 +9,7 @@ static class Inspection
     static string UsersPath => Path.Combine(Path.GetDirectoryName(Config.Path)!, "users.json");
     static Dictionary<string, byte[]> users = new(StringComparer.Ordinal);
     static bool Enabled => (Config.RawwsEnabled && Config.InspectionMode != "off") ||
-                           (Config.LlUdpEnabled && Config.LlAuthMode != "off");
+                           ((Config.LlUdpEnabled || Config.LlDtlsEnabled) && Config.LlAuthMode != "off");
 
     public static void Initialize()
     {

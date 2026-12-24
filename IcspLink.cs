@@ -3,7 +3,6 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 
 namespace CoreServer;
 
@@ -17,9 +16,8 @@ namespace CoreServer;
 // (one syscall for many small packets).
 //
 // TCP uses CableEncryption. Authenticated I2P streams carry ICSP frames directly.
-// For TCP, keys = the keys this connection may
-// use: one for a dialed wire; for an accepted one, every wire on that IP, and the first record that
-// decrypts picks the key (we send nothing until then).
+// For TCP, keys includes the pre-shared authentication key of the dialed wire, or the keys of
+// every wire on the accepted connection's source IP. ICSP starts after the CableEncryption handshake.
 sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bool i2p = false)
 {
     const int ReceiveBufferBytes = 256 * 1024;   // several big Transmit frames per read (there are few links)
@@ -36,10 +34,8 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
     long queuedBytes;
     long lastHeard;   // Environment.TickCount64 of the last received bytes
     volatile string? neighbor;
-    // our salt goes out first; each direction has its own cipher (null = key or salt not known yet)
-    readonly byte[] sendSalt = CableEncryption.NewSalt();
     CableCipher? receiveCipher;
-    volatile CableCipher? sendCipher;
+    CableCipher? sendCipher;
     static long lastSecurityLog;
 
     public bool Dialed { get; } = dialed;   // we connected to it (otherwise it connected to us)
@@ -57,16 +53,18 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
     public async Task RunAsync()
     {
         Log.Debug($"ICSP: connected to {Name}");
-        Volatile.Write(ref lastHeard, Environment.TickCount64);
-        if (keys.Length == 1) sendCipher = new CableCipher(keys[0], sendSalt);
-        var sending = SendLoopAsync();
-        var timer = KeepAliveLoopAsync();
-        SendControl(Outgoing.Fixed(Icsp.WhoAreYouFrame));
+        Task sending = Task.CompletedTask;
+        Task timer = Task.CompletedTask;
         string why = "closed by the neighbor";
         try
         {
+            if (!i2p) await SecureAsync();
+            Volatile.Write(ref lastHeard, Environment.TickCount64);
+            sending = SendLoopAsync();
+            timer = KeepAliveLoopAsync();
+            SendControl(Outgoing.Fixed(Icsp.WhoAreYouFrame));
             if (i2p) await ReceiveI2pAsync();
-            else await ReceiveLoopAsync();
+            else await ReceiveLoopAsync(receiveCipher!);
         }
         catch (Exception e) when (e is SocketException or ObjectDisposedException or OperationCanceledException or IOException or InvalidDataException)
         {
@@ -85,6 +83,25 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
             receiveCipher?.Dispose();
             sendCipher?.Dispose();
             closed.TrySetResult();
+        }
+    }
+
+    async Task SecureAsync()
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        timeout.CancelAfter(Config.IcspTimeoutMs);
+        using var stream = new NetworkStream(socket, ownsSocket: false);
+        try
+        {
+            (sendCipher, receiveCipher) = await CableEncryption.HandshakeAsync(stream, Dialed, keys, timeout.Token);
+        }
+        catch (OperationCanceledException) when (!cts.IsCancellationRequested)
+        {
+            throw SecurityProblem("CableEncryption v1.6 handshake timed out");
+        }
+        catch (InvalidDataException e)
+        {
+            throw SecurityProblem(e.Message);
         }
     }
 
@@ -122,13 +139,12 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
         }
     }
 
-    async Task ReceiveLoopAsync()
+    async Task ReceiveLoopAsync(CableCipher receiveCipher)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(ReceiveBufferBytes);
         int start = 0, end = 0;
         long skip = 0;      // bytes of an oversized record still to throw away
         long body = -1;     // body size of the record at `start` once its length block is decrypted
-        byte[]? salt = null; // the neighbor's salt, remembered once its first record proves it genuine
         try
         {
             while (true)
@@ -145,30 +161,11 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
                         if (skip > 0) break;
                         continue;
                     }
-                    if (receiveCipher == null)
-                    {
-                        // the stream starts with the neighbor's salt; with several possible keys,
-                        // its first length block tells which one it uses
-                        int need = CableEncryption.SaltBytes + (keys.Length > 1 ? CableEncryption.LengthBlock : 0);
-                        if (available < need) break;
-                        salt = buffer.AsSpan(start, CableEncryption.SaltBytes).ToArray();
-                        receiveCipher = keys.Length == 1 ? new CableCipher(keys[0], salt)
-                                      : PickKey(salt, buffer.AsSpan(start + CableEncryption.SaltBytes, CableEncryption.LengthBlock))
-                                        ?? throw SecurityProblem("can't decrypt: the key in seckeys differs from the other side's, or the data was changed on the way");
-                        start += CableEncryption.SaltBytes;
-                        continue;
-                    }
                     if (body < 0)
                     {
                         if (available < CableEncryption.LengthBlock) break;
                         if (!receiveCipher.OpenLength(buffer.AsSpan(start, CableEncryption.LengthBlock), out uint length))
-                            throw SecurityProblem("can't decrypt: the key in seckeys differs from the other side's, or the data was changed on the way");
-                        if (salt != null)
-                        {
-                            if (!CableEncryption.Remember(salt))
-                                throw SecurityProblem("this encrypted stream was seen before: someone replays a recorded connection or sends ours back");
-                            salt = null;
-                        }
+                            throw SecurityProblem("can't authenticate CableEncryption record length");
                         if (length < Icsp.HeaderBytes) throw new InvalidDataException($"record of {length} bytes is too short");
                         body = length;
                         if (CableEncryption.Overhead + body > MaxBufferedFrame)
@@ -197,7 +194,7 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
                     }
                     var record = buffer.AsSpan(start + CableEncryption.LengthBlock, (int)body + CableEncryption.TagBytes);
                     if (!receiveCipher.OpenBody(record))
-                        throw SecurityProblem("can't decrypt: the data was changed on the way");
+                        throw SecurityProblem("can't authenticate CableEncryption record body");
                     HandleBody(record[..(int)body]);
                     start += (int)total;
                     body = -1;
@@ -265,25 +262,6 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
             Log.Info($"ICSP: {Name}: {text} (logged at most once a minute)");
         }
         return new InvalidDataException(text);
-    }
-
-    // first record on an accepted connection: try the key of every wire on its IP on a copy of
-    // the length block; the matching key also becomes our sending key
-    CableCipher? PickKey(byte[] salt, ReadOnlySpan<byte> lengthBlock)
-    {
-        Span<byte> copy = stackalloc byte[CableEncryption.LengthBlock];
-        foreach (byte[] key in keys)
-        {
-            lengthBlock.CopyTo(copy);
-            using (var trial = new CableCipher(key, salt))
-            {
-                if (!trial.OpenLength(copy, out _)) continue;
-            }
-            sendCipher = new CableCipher(key, sendSalt);
-            Wake(); // whatever waited for the key can go now
-            return new CableCipher(key, salt);
-        }
-        return null;
     }
 
     void Handle(ReadOnlySpan<byte> frame)
@@ -454,15 +432,12 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
     {
         var batch = new List<Outgoing>();
         byte[] output = ArrayPool<byte>.Shared.Rent(2 * SendBatchBytes); // the encrypted batch
-        bool saltSent = false;
         try
         {
             while (true)
             {
                 await wake.WaitAsync(cts.Token);
                 Volatile.Write(ref wakePending, 0);
-                var cipher = sendCipher;
-                if (!i2p && cipher == null) continue; // accepted connection, key not known yet: queues wait
                 while (true)
                 {
                     int bytes = 0;
@@ -489,18 +464,11 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
                     int length = 0;
                     try
                     {
-                        int needed = CableEncryption.SaltBytes + bytes
-                                   + batch.Count * (CableEncryption.Overhead + CableEncryption.MaxPadding);
+                        int needed = bytes + batch.Count * (CableEncryption.Overhead + CableEncryption.MaxPadding);
                         if (output.Length < needed)
                         {
                             ArrayPool<byte>.Shared.Return(output);
                             output = ArrayPool<byte>.Shared.Rent(needed);
-                        }
-                        if (!i2p && !saltSent)
-                        {
-                            sendSalt.CopyTo(output, 0); // our direction starts with our salt
-                            length = CableEncryption.SaltBytes;
-                            saltSent = true;
                         }
                         foreach (var m in batch)
                         {
@@ -511,7 +479,7 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
                                 length += frame.Length;
                                 continue;
                             }
-                            length += cipher!.Seal(frame, CableEncryption.Padding(frame.Length), output.AsSpan(length));
+                            length += sendCipher!.Seal(frame, CableEncryption.Padding(frame.Length), output.AsSpan(length));
                         }
                     }
                     finally

@@ -15,6 +15,7 @@ static class LlPacket
     public static ReadOnlySpan<byte> Auth => [0x76, 0x80];
     public static ReadOnlySpan<byte> AuthOk => [0xd3, 0xf2];
     static ReadOnlySpan<byte> Data => [0x56, 0x92, 0x3f, 0xfd];
+    public static bool IsData(ReadOnlySpan<byte> frame) => frame.StartsWith(Data);
     const byte Last = 0xfa, More = 0x27;
     const int FixedDataBytes = 38; // prefix, lengths, numeric fields and CRC
     static readonly UTF8Encoding Utf8 = new(false, true);
@@ -62,12 +63,21 @@ static class LlPacket
     }
 
     public static bool TryReadData(ReadOnlySpan<byte> frame, out Icsp.TransmitView packet,
-                                   out int hopsOffset, out int forwardLength)
+                                   out int hopsOffset, out int forwardLength) =>
+        TryReadData(frame, out packet, out hopsOffset, out forwardLength, out _);
+
+    public static bool TryReadData(ReadOnlySpan<byte> frame, out Icsp.TransmitView packet,
+                                   out int hopsOffset, out int forwardLength, out bool crcError)
     {
+        crcError = false;
         packet = default;
         hopsOffset = forwardLength = 0;
-        if (frame.Length < FixedDataBytes || !frame.StartsWith(Data) ||
-            LlInputCrc.HashToUInt32(frame[..^4]) != BinaryPrimitives.ReadUInt32LittleEndian(frame[^4..])) return false;
+        if (frame.Length < FixedDataBytes || !frame.StartsWith(Data)) return false;
+        if (LlInputCrc.HashToUInt32(frame[..^4]) != BinaryPrimitives.ReadUInt32LittleEndian(frame[^4..]))
+        {
+            crcError = true;
+            return false;
+        }
         var r = new Icsp.Cursor(frame[Data.Length..^4]);
         packet.Destination = r.Take(r.U8());
         packet.Source = r.Take(r.U8());

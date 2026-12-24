@@ -3,24 +3,12 @@ using System.Security.Cryptography;
 
 namespace CoreServer;
 
-// CableEncryption v1.5: everything on a wire is AES-256-GCM with a key shared in advance (seckeys in
-// config.json). No handshake, and nothing on the TCP stream is distinguishable from random bytes:
-//
-//   [salt, 32 random bytes]                                  once, at the start of each direction
-//   [length, 4 bytes][tag, 16]  [body, length bytes][tag, 16]  every record
-//
-// - Each side starts its direction with its own random salt. The direction's session key is
-//   HKDF-SHA256(shared key, salt, info "CableEncryption v1.5").
-// - Nonces are not sent: a 96-bit big-endian counter per direction, from 0, +1 for every AEAD
-//   operation (the length block and the body take one each). Fresh salt = fresh key, so a nonce
-//   never repeats, whatever the clock does.
-// - length (uint32 BE) is the body's size without its tag. The body is one whole ICSP packet
-//   (with its own 5-byte header) followed by any number of padding bytes, which are ignored.
-// - No additional authenticated data.
+// CableEncryption v1.6 authenticates fresh P-256 ECDH shares using the wire's pre-shared key.
+// The ordered public shares bind the handshake to its roles and to this connection. Only the
+// ephemeral ECDH secret is used as input key material for the traffic keys.
 static class CableEncryption
 {
     public const int KeyBytes = 32;
-    public const int SaltBytes = 32;
     public const int TagBytes = 16;
     public const int NonceBytes = 12;
     public const int LengthBlock = 4 + TagBytes;           // encrypted length + its tag
@@ -29,41 +17,151 @@ static class CableEncryption
     // don't give them away; big ones are not padded (that would only cost bandwidth)
     public const int MaxPadding = 255;
     const int PadBelow = 1024;
+    const int CoordinateBytes = 32;
+    const int ShareBytes = 2 * CoordinateBytes;
+    const int ProofBytes = 32;
+    const int HelloBytes = ShareBytes + ProofBytes;
 
-    public static readonly byte[] Info = "CableEncryption v1.5"u8.ToArray();
+    static ReadOnlySpan<byte> ClientHelloLabel => "CableEncryption v1.6 client hello"u8;
+    static ReadOnlySpan<byte> ServerHelloLabel => "CableEncryption v1.6 server hello"u8;
+    static ReadOnlySpan<byte> SessionLabel => "CableEncryption v1.6 session keys"u8;
 
     public static byte[] NewKey() => RandomNumberGenerator.GetBytes(KeyBytes);
-
-    // our salt for one connection (remembered, see Remember)
-    public static byte[] NewSalt()
-    {
-        byte[] salt = RandomNumberGenerator.GetBytes(SaltBytes);
-        Remember(salt);
-        return salt;
-    }
 
     public static int Padding(int frameLength) =>
         frameLength < PadBelow ? RandomNumberGenerator.GetInt32(MaxPadding + 1) : 0;
 
-    // Salts this process has used or accepted in the last 24 h. A salt seen twice means a recorded
-    // stream played again, or our own stream sent back to us: both are refused.
-    static readonly Dictionary<string, long> seen = [];
-    static readonly Lock gate = new();
-
-    public static bool Remember(ReadOnlySpan<byte> salt)
+    public static async Task<(CableCipher Send, CableCipher Receive)> HandshakeAsync(
+        Stream stream, bool dialed, byte[][] keys, CancellationToken cancellation)
     {
-        string key = Convert.ToBase64String(salt);
-        long now = Environment.TickCount64;
-        lock (gate)
+        var hello = new byte[HelloBytes];
+        var shares = new byte[2 * ShareBytes]; // client X||Y, then server X||Y
+        var clientShare = shares.AsMemory(0, ShareBytes);
+        var serverShare = shares.AsMemory(ShareBytes);
+        byte[] key;
+        if (dialed)
         {
-            if (seen.Count >= 10_000)
+            key = keys.Single();
+        }
+        else
+        {
+            // Authenticate before doing the more expensive ECDH work. Several wires can share an IP.
+            await stream.ReadExactlyAsync(hello, cancellation);
+            key = FindKey(keys, hello);
+            hello.AsMemory(0, ShareBytes).CopyTo(clientShare);
+        }
+
+        var sessionKeys = new byte[3 * KeyBytes];
+        try
+        {
+            // Dispose the ephemeral private key as soon as the session keys have been derived.
+            using (var local = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256))
             {
-                foreach (var (old, at) in seen.ToArray())
+                var point = local.ExportParameters(includePrivateParameters: false).Q;
+                var localShare = dialed ? clientShare : serverShare;
+                point.X!.CopyTo(localShare.Span);
+                point.Y!.CopyTo(localShare.Span[CoordinateBytes..]);
+
+                if (dialed)
                 {
-                    if (now - at > 86_400_000) seen.Remove(old);
+                    clientShare.CopyTo(hello);
+                    HelloProof(key, ClientHelloLabel, clientShare.Span, hello.AsSpan(ShareBytes));
+                    await stream.WriteAsync(hello, cancellation);
+                    await stream.ReadExactlyAsync(hello, cancellation);
+                    hello.AsMemory(0, ShareBytes).CopyTo(serverShare);
+                    if (!MatchesHello(key, ServerHelloLabel, shares, hello.AsSpan(ShareBytes)))
+                        throw new InvalidDataException("CableEncryption v1.6 server authentication failed");
+                    DeriveSessionKeys(local, serverShare.Span, shares, sessionKeys);
+                }
+                else
+                {
+                    DeriveSessionKeys(local, clientShare.Span, shares, sessionKeys);
+                    serverShare.CopyTo(hello);
+                    HelloProof(key, ServerHelloLabel, shares, hello.AsSpan(ShareBytes));
                 }
             }
-            return seen.TryAdd(key, now);
+
+            // Require the caller to prove possession of the new ECDH secret. A recorded client
+            // hello alone can never open a link or make the server send an ICSP frame.
+            byte[] finish = HMACSHA256.HashData(sessionKeys.AsSpan(2 * KeyBytes), shares);
+            if (dialed)
+            {
+                await stream.WriteAsync(finish, cancellation);
+            }
+            else
+            {
+                await stream.WriteAsync(hello, cancellation);
+                await stream.ReadExactlyAsync(hello.AsMemory(0, ProofBytes), cancellation);
+                if (!CryptographicOperations.FixedTimeEquals(finish, hello.AsSpan(0, ProofBytes)))
+                    throw new InvalidDataException("CableEncryption v1.6 client key confirmation failed");
+            }
+
+            int sendOffset = dialed ? 0 : KeyBytes;
+            int receiveOffset = dialed ? KeyBytes : 0;
+            var send = new CableCipher(sessionKeys.AsSpan(sendOffset, KeyBytes));
+            try { return (send, new CableCipher(sessionKeys.AsSpan(receiveOffset, KeyBytes))); }
+            catch { send.Dispose(); throw; }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(sessionKeys);
+        }
+    }
+
+    static byte[] FindKey(byte[][] keys, ReadOnlySpan<byte> hello)
+    {
+        foreach (byte[] key in keys)
+        {
+            if (MatchesHello(key, ClientHelloLabel, hello[..ShareBytes], hello[ShareBytes..]))
+                return key;
+        }
+        throw new InvalidDataException("CableEncryption v1.6 client authentication failed");
+    }
+
+    static bool MatchesHello(ReadOnlySpan<byte> key, ReadOnlySpan<byte> label,
+        ReadOnlySpan<byte> shares, ReadOnlySpan<byte> proof)
+    {
+        Span<byte> expected = stackalloc byte[ProofBytes];
+        HelloProof(key, label, shares, expected);
+        return CryptographicOperations.FixedTimeEquals(expected, proof);
+    }
+
+    static void HelloProof(ReadOnlySpan<byte> key, ReadOnlySpan<byte> label,
+        ReadOnlySpan<byte> shares, Span<byte> proof)
+    {
+        Span<byte> input = stackalloc byte[label.Length + shares.Length];
+        label.CopyTo(input);
+        shares.CopyTo(input[label.Length..]);
+        HMACSHA256.HashData(key, input, proof);
+    }
+
+    static void DeriveSessionKeys(ECDiffieHellman local, ReadOnlySpan<byte> remoteShare,
+        ReadOnlySpan<byte> shares, Span<byte> sessionKeys)
+    {
+        byte[] secret;
+        try
+        {
+            using var remote = ECDiffieHellman.Create(new ECParameters
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                Q = new ECPoint { X = remoteShare[..CoordinateBytes].ToArray(), Y = remoteShare[CoordinateBytes..].ToArray() },
+            });
+            using var remotePublic = remote.PublicKey;
+            secret = local.DeriveRawSecretAgreement(remotePublic);
+        }
+        catch (CryptographicException e)
+        {
+            throw new InvalidDataException("Invalid CableEncryption v1.6 ECDH share", e);
+        }
+        try
+        {
+            Span<byte> salt = stackalloc byte[32];
+            SHA256.HashData(shares, salt);
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, sessionKeys, salt, SessionLabel);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(secret);
         }
     }
 }
@@ -74,13 +172,7 @@ sealed class CableCipher : IDisposable
     readonly AesGcm aes;
     ulong counter;
 
-    public CableCipher(byte[] sharedKey, ReadOnlySpan<byte> salt)
-    {
-        Span<byte> key = stackalloc byte[CableEncryption.KeyBytes];
-        HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedKey, key, salt, CableEncryption.Info);
-        aes = new AesGcm(key, CableEncryption.TagBytes);
-        CryptographicOperations.ZeroMemory(key);
-    }
+    public CableCipher(ReadOnlySpan<byte> sessionKey) => aes = new AesGcm(sessionKey, CableEncryption.TagBytes);
 
     public void Dispose() => aes.Dispose();
 

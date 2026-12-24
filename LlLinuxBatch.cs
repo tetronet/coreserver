@@ -42,7 +42,16 @@ sealed unsafe partial class LlLinuxBatch
     private static partial int SendMany(int fd, Message* messages, uint count, int flags);
 
     readonly record struct Forwarded(int Slot, int Length, IPEndPoint Endpoint);
-    readonly Socket socket;
+    readonly LlUdp owner;
+    long receiveCalls, received, sendCalls, sentNative, partialSends, dropped, fallbacks;
+    int maxBatch;
+
+    public void Report()
+    {
+        if (Config.LlUdpDiagnostics || dropped != 0 || fallbacks != 0)
+            Log.Info($"LL UDP recvmmsg calls={receiveCalls} packets={received} max={maxBatch} " +
+                $"sendmmsg calls={sendCalls} packets={sentNative} partial={partialSends} dropped={dropped} fallback={fallbacks}");
+    }
     readonly int fd;
     readonly byte[] datagrams = GC.AllocateUninitializedArray<byte>(Capacity * DatagramSize, pinned: true);
     readonly byte[] addresses = GC.AllocateUninitializedArray<byte>(Capacity * AddressSize, pinned: true);
@@ -52,9 +61,9 @@ sealed unsafe partial class LlLinuxBatch
     int outgoingCount;
     bool nativeSend = true;
 
-    LlLinuxBatch(Socket socket)
+    LlLinuxBatch(Socket socket, LlUdp owner)
     {
-        this.socket = socket;
+        this.owner = owner;
         // LlUdp owns the socket and awaits the receive loop before disposing it.
         fd = socket.SafeHandle.DangerousGetHandle().ToInt32();
         fixed (byte* data = datagrams, names = addresses)
@@ -68,7 +77,7 @@ sealed unsafe partial class LlLinuxBatch
         }
     }
 
-    public static LlLinuxBatch? TryCreate(Socket socket)
+    public static LlLinuxBatch? TryCreate(Socket socket, LlUdp owner)
     {
         if (!Config.LlUdpLinuxBatching || !OperatingSystem.IsLinux() ||
             RuntimeInformation.ProcessArchitecture is not (Architecture.X64 or Architecture.Arm64) ||
@@ -76,7 +85,7 @@ sealed unsafe partial class LlLinuxBatch
         try
         {
             return NativeLibrary.TryGetExport(libc, "recvmmsg", out _) &&
-                   NativeLibrary.TryGetExport(libc, "sendmmsg", out _) ? new LlLinuxBatch(socket) : null;
+                   NativeLibrary.TryGetExport(libc, "sendmmsg", out _) ? new LlLinuxBatch(socket, owner) : null;
         }
         finally { NativeLibrary.Free(libc); }
     }
@@ -88,7 +97,13 @@ sealed unsafe partial class LlLinuxBatch
         int count;
         fixed (Message* messages = receiveMessages)
             count = ReceiveMany(fd, messages, Capacity, DontWait, 0);
-        if (count >= 0) return count;
+        receiveCalls++;
+        if (count >= 0)
+        {
+            received += count;
+            maxBatch = Math.Max(maxBatch, count);
+            return count;
+        }
         int error = Marshal.GetLastPInvokeError();
         return error switch
         {
@@ -146,11 +161,23 @@ sealed unsafe partial class LlLinuxBatch
                 while (sent < count)
                 {
                     int result = SendMany(fd, messages + sent, (uint)(count - sent), DontWait);
-                    if (result > 0) { sent += result; continue; }
+                    sendCalls++;
+                    if (result > 0)
+                    {
+                        if (result < count - sent) partialSends++;
+                        sentNative += result;
+                        if (Config.LlUdpDiagnostics) Interlocked.Add(ref owner.LocalSent, result);
+                        sent += result;
+                        continue;
+                    }
                     int error = result < 0 ? Marshal.GetLastPInvokeError() : Again;
                     if (error == Interrupted) continue;
-                    if (error == Again) return; // same drop-on-backpressure policy as the portable listener
-                    if (error is NotImplemented or PermissionDenied) nativeSend = false;
+                    if (error == Again) { dropped += count - sent; return; }
+                    if (error is NotImplemented or PermissionDenied)
+                    {
+                        nativeSend = false;
+                        Log.Info($"LL UDP: sendmmsg disabled (errno {error}), using SendTo");
+                    }
                     break; // isolate a per-destination error by trying the unsent datagrams individually
                 }
             }
@@ -158,7 +185,9 @@ sealed unsafe partial class LlLinuxBatch
         for (int i = sent; i < count; i++)
         {
             var item = outgoing[i];
-            LlUdp.Send(socket, datagrams.AsSpan(item.Slot * DatagramSize, item.Length), item.Endpoint);
+            fallbacks++;
+            if (owner.Send(datagrams.AsSpan(item.Slot * DatagramSize, item.Length), item.Endpoint) && Config.LlUdpDiagnostics)
+                Interlocked.Increment(ref owner.LocalSent);
         }
     }
 

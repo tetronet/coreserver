@@ -149,12 +149,14 @@ static void ConfigureHost(IHostApplicationBuilder builder)
     builder.Logging.SetMinimumLevel(LogLevel.Warning);
     builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(2));
     if (Config.LlUdpEnabled) builder.Services.AddHostedService<LlUdp>();
+    if (Config.LlDtlsEnabled) builder.Services.AddSingleton<IHostedService>(_ => new LlUdp(secure: true));
 }
 
 static async Task RunServerAsync(IHost host)
 {
     var stopping = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
     _ = Inspection.ReloadAsync(stopping);
+    _ = Config.ReloadLlDtlsPsksAsync(stopping);
     IcspNet.Start(stopping);
     await host.RunAsync();
 }

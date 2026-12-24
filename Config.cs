@@ -20,11 +20,27 @@ static class Config
     public static bool RawwsEnabled { get; private set; }
     public static bool LlCiocilMiniEnabled { get; private set; }
     public static bool LlUdpEnabled => LlCiocilMiniEnabled && LlUdpPort != 0;
+    public static bool LlDtlsEnabled => LlCiocilMiniEnabled && LlDtlsPort != 0;
     public static int LlUdpPort { get; private set; }
+    public static int LlDtlsPort { get; private set; }
+    static IReadOnlyDictionary<string, byte[]> llDtlsPsks = new Dictionary<string, byte[]>();
+    public static IReadOnlyDictionary<string, byte[]> LlDtlsPsks => Volatile.Read(ref llDtlsPsks);
     public static System.Net.IPAddress LlUdpAddress { get; private set; } = System.Net.IPAddress.Loopback;
     public static string LlAuthMode { get; private set; } = "off";
     public static int LlUdpMtu { get; private set; }
+    public static bool LlUdpDiagnostics { get; private set; }
+    public static int LlUdpWorkers { get; private set; }
+    public static int LlUdpReceives { get; private set; }
+    public static int LlUdpReceiveBufferBytes { get; private set; }
+    public static int LlUdpSendBufferBytes { get; private set; }
     public static bool LlUdpLinuxBatching { get; private set; }
+    public static bool LlUdpWindowsDirect { get; private set; }
+    public static int LlUdpRioSlots { get; private set; }
+    public static string LlUdpRioWait { get; private set; } = "poll";
+    public static int LlUdpRioSpinUs { get; private set; } = 0;
+    public static int LlUdpRioTxBatch { get; private set; } = 0;
+    public static int LlUdpRioTxMaxUs { get; private set; } = 50;
+    public static bool LlUdpWindowsRio { get; private set; }
     public static string LocalAddress { get; private set; } = "";
     public static string[] LocalBlocks { get; private set; } = [];
     // how many digits are generated for slaves
@@ -102,10 +118,24 @@ static class Config
         RawwsEnabled = s.RawwsEnabled;
         LlCiocilMiniEnabled = s.LlCiocilMiniEnabled;
         LlUdpPort = s.LlUdpPort;
+        LlDtlsPort = s.LlDtlsPort;
+        llDtlsPsks = DecodeLlDtlsPsks(s.LlDtlsPsks);
         LlUdpAddress = System.Net.IPAddress.Parse(s.LlUdpAddress);
         LlAuthMode = s.LlAuthMode;
         LlUdpMtu = s.LlUdpMtu;
+        LlUdpDiagnostics = s.LlUdpDiagnostics;
+        LlUdpWorkers = s.LlUdpWorkers;
+        LlUdpReceives = s.LlUdpReceives;
+        LlUdpReceiveBufferBytes = s.LlUdpReceiveBufferBytes;
+        LlUdpSendBufferBytes = s.LlUdpSendBufferBytes;
         LlUdpLinuxBatching = s.LlUdpLinuxBatching;
+        LlUdpWindowsDirect = s.LlUdpWindowsDirect;
+        LlUdpRioSlots = s.LlUdpRioSlots;
+        LlUdpRioWait = s.LlUdpRioWait;
+        LlUdpRioSpinUs = s.LlUdpRioSpinUs;
+        LlUdpRioTxBatch = s.LlUdpRioTxBatch;
+        LlUdpRioTxMaxUs = s.LlUdpRioTxMaxUs;
+        LlUdpWindowsRio = s.LlUdpWindowsRio;
         LocalAddress = s.LocalAddress;
         LocalBlocks = s.LocalAddress.Split('-');
         SmlaLength = s.SmlaLength;
@@ -201,6 +231,53 @@ static class Config
         return System.IO.Path.Combine(AppContext.BaseDirectory, "config.json");
     }
 
+    static Dictionary<string, byte[]> DecodeLlDtlsPsks(Dictionary<string, string> keys) =>
+        keys.ToDictionary(p => p.Key, p => Convert.FromHexString(p.Value), StringComparer.Ordinal);
+
+    public static async Task ReloadLlDtlsPsksAsync(CancellationToken stopping)
+    {
+        if (!LlDtlsEnabled) return;
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        bool failed = false;
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stopping))
+            {
+                try
+                {
+                    var settings = SettingsJson.Read(Path, await File.ReadAllTextAsync(Path, stopping));
+                    ValidateLlDtlsPsks(settings.LlDtlsPsks, true, static (ok, message) =>
+                    {
+                        if (!ok) throw new ConfigException(message);
+                    });
+                    Volatile.Write(ref llDtlsPsks, DecodeLlDtlsPsks(settings.LlDtlsPsks));
+                    if (failed) Log.Info("Reloaded LL DTLS PSKs.");
+                    failed = false;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ConfigException or InvalidOperationException)
+                {
+                    // Parsing errors elsewhere in the file may contain sensitive configuration text.
+                    if (!failed) Log.Error("Cannot reload ll_dtls_psks from config.json; retaining previous keys.");
+                    failed = true;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+    }
+
+    static void ValidateLlDtlsPsks(Dictionary<string, string> keys, bool enabled, Action<bool, string> check)
+    {
+        check(!enabled || keys.Count > 0,
+            "ll_dtls_psks must contain at least one key when the LL DTLS listener is enabled");
+        foreach (var (identity, key) in keys)
+        {
+            check(identity.Length is >= 1 and <= 128 && identity.All(c => c is >= '!' and <= '~'),
+                "ll_dtls_psks identities must contain 1..128 printable ASCII characters without spaces");
+            check(key.Length == 64 && key.All(char.IsAsciiHexDigit),
+                "ll_dtls_psks values must be 64 hexadecimal digits");
+        }
+    }
+
     static void Validate(Settings s)
     {
         var errors = new List<string>();
@@ -208,13 +285,29 @@ static class Config
 
         Check(s.InspectionMode is "off" or "optional" or "required", "inspection_mode must be off, optional or required");
         Check(s.LlUdpPort is >= 0 and <= 65535, "ll_udp_port must be 0..65535 (0 disables UDP)");
+        Check(s.LlDtlsPort is >= 0 and <= 65535, "ll_dtls_port must be 0..65535 (0 disables DTLS)");
+        Check(s.LlDtlsPort == 0 || s.LlDtlsPort != s.LlUdpPort, "ll_dtls_port must differ from ll_udp_port");
+        ValidateLlDtlsPsks(s.LlDtlsPsks, s.LlCiocilMiniEnabled && s.LlDtlsPort != 0, Check);
         Check(System.Net.IPAddress.TryParse(s.LlUdpAddress, out _), "ll_udp_address must be an IP address");
         Check(s.LlAuthMode is "off" or "optional" or "required", "ll_auth_mode must be off, optional or required");
         Check(s.LlUdpMtu is > 0 and <= LlPacket.MaxDatagram, "ll_udp_mtu must be 1..65507");
+        Check(s.LlUdpWorkers is >= 0 and <= 8, "ll_udp_workers must be >= 0 and <= 8");
+        Check(!s.LlUdpWindowsDirect || s.LlUdpWorkers == 0, "ll_udp_windows_direct requires ll_udp_workers = 0");
+        Check(s.LlUdpRioSlots is >= 128 and <= 8192, "ll_udp_rio_slots must be 128..8192");
+        Check(s.LlUdpRioWait is "poll" or "yield" or "event", "ll_udp_rio_wait is poll or yield or event");
+        Check(s.LlUdpRioSpinUs is >= 0 and <= 10000, "ll_udp_rio_spin_us is >= 0 and <= 10000");
+        Check(s.LlUdpRioTxBatch is 0 or 2 or 4 or 8, "ll_udp_rio_tx_batch is 0 or 2 or 4 or 8");
+        Check(s.LlUdpRioTxMaxUs is >= 1 and <= 10000, "ll_udp_rio_tx_max_us is >= 1 and <= 10000");
+        Check(!s.LlUdpWindowsRio || !s.LlUdpWindowsDirect, "choose only one Windows UDP mode");
+        Check(!s.LlUdpWindowsRio || s.LlUdpWorkers == 0, "ll_udp_windows_rio requires ll_udp_workers = 0");
+        Check(s.LlUdpWorkers != 0 || s.LlUdpReceives == 1, "ll_udp_workers = 0 requires ll_udp_receives = 1");
+        Check(s.LlUdpReceives is 1 or 2 or 4 or 8, "ll_udp_receives must be 1 or 2 or 4 or 8");
+        Check(s.LlUdpReceiveBufferBytes is >= 0, "ll_udp_receive_buffer_bytes must be >= 0");
+        Check(s.LlUdpSendBufferBytes is >= 0, "ll_udp_send_buffer_bytes must be >= 0");
         bool addressOk = s.LocalAddress is { Length: > 0 }
             && s.LocalAddress.Split('-').All(b => b.Length is > 0 and <= 16 && b.All(char.IsAsciiDigit));
         Check(addressOk, "local_address must be digit blocks like \"7\"");
-        Check(!s.LlCiocilMiniEnabled || s.LlUdpPort == 0 || s.LocalAddress.Length + 1L + s.SmlaLength <= byte.MaxValue,
+        Check(!s.LlCiocilMiniEnabled || (s.LlUdpPort == 0 && s.LlDtlsPort == 0) || s.LocalAddress.Length + 1L + s.SmlaLength <= byte.MaxValue,
             "local_address with the SMLA suffix must fit in 255 bytes for LL-CIoCIL-mini");
         // the registry is an array of 10^smla_length entries (8 bytes each)
         Check(s.SmlaLength is >= 1 and <= 7, "smla_length must be 1..7");
@@ -279,10 +372,24 @@ sealed class Settings
     public bool RawwsEnabled { get; set; } = true;
     public bool LlCiocilMiniEnabled { get; set; } = true;
     public int LlUdpPort { get; set; }
+    public int LlDtlsPort { get; set; }
+    public Dictionary<string, string> LlDtlsPsks { get; set; } = [];
     public string LlUdpAddress { get; set; } = "127.0.0.1";
     public string LlAuthMode { get; set; } = "off";
     public int LlUdpMtu { get; set; } = 1400;
+    public bool LlUdpDiagnostics { get; set; }
+    public int LlUdpWorkers { get; set; }
+    public int LlUdpReceives { get; set; } = 1;
+    public int LlUdpReceiveBufferBytes { get; set; } = 16 * 1024 * 1024;
+    public int LlUdpSendBufferBytes { get; set; }
     public bool LlUdpLinuxBatching { get; set; } = true;
+    public bool LlUdpWindowsDirect { get; set; }
+    public int LlUdpRioSlots { get; set; } = 4096;
+    public string LlUdpRioWait { get; set; } = "poll";
+    public int LlUdpRioSpinUs { get; set; } = 0;
+    public int LlUdpRioTxBatch { get; set; } = 0;
+    public int LlUdpRioTxMaxUs { get; set; } = 50;
+    public bool LlUdpWindowsRio { get; set; }
     public string LocalAddress { get; set; } = "7";
     public int SmlaLength { get; set; } = 3;
 
@@ -336,10 +443,24 @@ static class SettingsJson
         Bool("rawws_enabled", s => s.RawwsEnabled, (s, v) => s.RawwsEnabled = v),
         Bool("ll_ciocil_mini_enabled", s => s.LlCiocilMiniEnabled, (s, v) => s.LlCiocilMiniEnabled = v),
         Int("ll_udp_port", s => s.LlUdpPort, (s, v) => s.LlUdpPort = v),
+        Int("ll_dtls_port", s => s.LlDtlsPort, (s, v) => s.LlDtlsPort = v),
+        StrMap("ll_dtls_psks", s => s.LlDtlsPsks, (s, v) => s.LlDtlsPsks = v),
         Str("ll_udp_address", s => s.LlUdpAddress, (s, v) => s.LlUdpAddress = v),
         Str("ll_auth_mode", s => s.LlAuthMode, (s, v) => s.LlAuthMode = v),
         Int("ll_udp_mtu", s => s.LlUdpMtu, (s, v) => s.LlUdpMtu = v),
+        Bool("ll_udp_diagnostics", s => s.LlUdpDiagnostics, (s, v) => s.LlUdpDiagnostics = v),
+        Int("ll_udp_workers", s => s.LlUdpWorkers, (s, v) => s.LlUdpWorkers = v),
+        Int("ll_udp_receives", s => s.LlUdpReceives, (s, v) => s.LlUdpReceives = v),
+        Int("ll_udp_receive_buffer_bytes", s => s.LlUdpReceiveBufferBytes, (s, v) => s.LlUdpReceiveBufferBytes = v),
+        Int("ll_udp_send_buffer_bytes", s => s.LlUdpSendBufferBytes, (s, v) => s.LlUdpSendBufferBytes = v),
         Bool("ll_udp_linux_batching", s => s.LlUdpLinuxBatching, (s, v) => s.LlUdpLinuxBatching = v),
+        Bool("ll_udp_windows_direct", s => s.LlUdpWindowsDirect, (s, v) => s.LlUdpWindowsDirect = v),
+        Int("ll_udp_rio_slots", s => s.LlUdpRioSlots, (s, v) => s.LlUdpRioSlots = v),
+        Str("ll_udp_rio_wait", s => s.LlUdpRioWait, (s, v) => s.LlUdpRioWait = v),
+        Int("ll_udp_rio_spin_us", s => s.LlUdpRioSpinUs, (s, v) => s.LlUdpRioSpinUs = v),
+        Int("ll_udp_rio_tx_batch", s => s.LlUdpRioTxBatch, (s, v) => s.LlUdpRioTxBatch = v),
+        Int("ll_udp_rio_tx_max_us", s => s.LlUdpRioTxMaxUs, (s, v) => s.LlUdpRioTxMaxUs = v),
+        Bool("ll_udp_windows_rio", s => s.LlUdpWindowsRio, (s, v) => s.LlUdpWindowsRio = v),
         Str("local_address", s => s.LocalAddress, (s, v) => s.LocalAddress = v),
         Int("smla_length", s => s.SmlaLength, (s, v) => s.SmlaLength = v),
 

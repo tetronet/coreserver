@@ -93,7 +93,7 @@ static class IcspBridge
         else
         {
             if (Icsp.TryParseTransmit(buffer.AsSpan(0, w.Position), out var packet))
-                local!.Send(in packet, receiver, packet.Hops);
+                local!.Send(in packet, receiver, packet.Hops, fromRawws: true);
             ArrayPool<byte>.Shared.Return(buffer);
         }
         return;

@@ -16,10 +16,9 @@ Community: [t.me/TetronetCommunications](https://t.me/TetronetCommunications)
   from other networks that claim to come from ours are dropped.
 - **Links between core servers (ICSP)** with a routing table that updates itself. Routes appear and
   disappear as links go up and down (with split horizon), and the hop count (`max_hops`) is limited.
-- **Encryption of the wires (CableEncryption v1.5)**: TCP links between core servers use AES-256-GCM
-  with pre-shared keys. There's no handshake and no plaintext headers, so the TCP stream looks like random
-  bytes. Small packets get random padding, keep-alives go out at random intervals, and replayed connections
-  are refused.
+- **Encryption of the wires (CableEncryption v1.6)**: TCP links authenticate an ephemeral ECDH handshake
+  with pre-shared keys. Each connection gets fresh AES-256-GCM keys, one per direction. Small packets
+  still get random padding and keep-alives go out at random intervals.
 - **Overload protection**: each connection has a bounded send queue. When it's full, new packets are
   dropped (tail drop), packets that wait too long are dropped too, and connections that are stuck get
   disconnected. There's a hard limit on total queue memory and limits on clients, clients per IP, message
@@ -111,7 +110,7 @@ The main settings:
 | `wires` | `[]` | other core servers to link with: `"host:port"` or `"host"` (port 6336), or a classic 52-character Base32 address ending in `.b32.i2p` |
 | `i2p_enabled` | `false` | start bundled i2pd even with no I2P neighbors, to obtain your own address |
 | `icsp_port` | `6336` | port where other core servers connect to us (`0` means only dial out) |
-| `seckeys` | | wire encryption keys, see below |
+| `seckeys` | | pre-shared wire authentication keys, see below |
 
 Every other setting (queues, timeouts, ICSP intervals) is described in the comments of the generated
 `config.json`.
@@ -128,6 +127,47 @@ On glibc Linux (x64 or Arm64), `ll_udp_linux_batching` (default `true`) receives
 `recvmmsg` and sends LL-to-LL forwards with `sendmmsg`. Batches contain at most 32 datagrams
 and are sent without waiting for more traffic. Set it to `false` to use the portable UDP path.
 
+`ll_udp_receive_buffer_bytes` requests 16777216 bytes by default. Set it to 0 to keep the OS
+default. The optional `ll_udp_send_buffer_bytes` keeps the OS default at 0. The startup log
+shows both actual sizes after binding.
+
+Windows has two optional single-threaded receive loops. Both require `ll_udp_workers = 0`
+and `ll_udp_receives = 1`. Use only one at a time. Both are off by default.
+
+- `ll_udp_windows_direct` uses nonblocking recvfrom and polls when idle.
+- `ll_udp_windows_rio` uses Windows x64 Registered I/O. Set `ll_udp_rio_slots` from 128 to 8192.
+  The default 4096 slots require 276.25 MiB and 8192 slots require 548.25 MiB of
+  pinned memory in addition to the OS socket buffers. It polls completions during traffic
+  and sleeps briefly after 10 ms of inactivity. Expect a busy CPU under load. Socket or
+  memory registration failures stop startup. Confirm "Windows Registered I/O" in the log.
+
+The RIO options below are local to Windows Registered I/O. They do not change the packet format.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `ll_udp_rio_wait` | `"poll"` | `poll` keeps the original busy loop. `yield` gives other runnable threads a chance on a shared CPU. Both sleep briefly after 10 ms of inactivity. `event` waits for RX, TX, cancellation or maintenance. |
+| `ll_udp_rio_spin_us` | `0` | Busy-poll for 0–10000 µs after a receive before yielding or waiting for events. Ignored by `poll`. |
+| `ll_udp_rio_tx_batch` | `0` | Zero preserves the previous flush per RX group. 2, 4 and 8 cap a group of deferred forwards across RX reads. |
+| `ll_udp_rio_tx_max_us` | `50` | Age threshold for a deferred group, 1–10000 µs. Checked by the I/O loop, not a hard scheduling deadline. |
+
+An empty RX queue, low receive depth, control traffic, a bridge send, maintenance or shutdown
+can commit a smaller group. CRC verification and in-place forwarding stay enabled.
+For clients sharing the server CPU, try `ll_udp_rio_wait = "yield"` and `ll_udp_rio_spin_us = 20`.
+Measure on your own host before changing dedicated CPU settings. See [profiling notes](LL_UDP_PROFILE.md).
+
+See [the single-core benchmark](../LlUdpBench/README.md) for CPU affinity, packet sizes
+and test settings. Large loopback packets are unsuitable for typical physical MTUs.
+
+Portable I/O defaults to sequential forwarding (`ll_udp_workers = 0`, `ll_udp_receives = 1`).
+Set 1–8 workers to enable bounded queues and select 1, 2, 4 or 8 pending receives.
+Each worker has 64 queue slots and one active buffer, about 4 MiB per worker. Source endpoints
+are assigned to workers by hash. A full queue pauses dispatch and may cause kernel drops.
+Control traffic waits for earlier forwards before changing a session.
+
+`ll_udp_diagnostics` (default `false`) enables shutdown totals for data frames, local forwards,
+successful local sends, lock timing, queue depth and Linux batching. Send errors are counted
+by socket error code even with diagnostics off. See the [loopback benchmark](../LlUdpBench/README.md).
+
 `ll_udp_mtu` (default 1400) limits data and metadata individually in both directions. The
 complete packet must also fit in a UDP datagram. Query type and metadata sent to LL clients must
 be ASCII. When a RAWWS packet without `max_hops` goes to a local LL client, it gets the maximum
@@ -136,8 +176,56 @@ LL hop count.
 `ll_auth_mode` controls LL clients independently of RAWWS `inspection_mode`. With `off` (default),
 clients can send Connect immediately. `optional` also accepts LL-auth, and `required` requires
 successful LL-auth before Connect. Both authentication methods share `users.json` and SMLA
-reservations. LL-auth carries the password in cleartext inside UDP, so use a trusted network or
-an encrypted tunnel. WebSocket TLS does not cover this listener.
+reservations. The ordinary UDP listener carries LL-auth passwords in cleartext. Use it on a trusted
+network or through an encrypted tunnel. For a protected LL listener, configure the separate DTLS port.
+
+### LL-CIoCIL-mini over DTLS 1.3
+
+Build or publish `CoreServer.sln` in Visual Studio as usual. NuGet restores the managed SharpDTLS
+dependency, and CoreServer runs the optional listener in the server process.
+
+This `config.json` example enables DTLS-only LL service for local testing. Replace the PSK placeholder
+with 64 hexadecimal digits from a randomly generated 32-byte key. For remote clients, set
+`ll_udp_address` to the server's listening interface address. To also serve ordinary UDP clients on
+a trusted network, set `ll_udp_port` to a different nonzero port.
+
+```json
+{
+  "local_address": "7",
+  "rawws_enabled": false,
+  "ll_ciocil_mini_enabled": true,
+  "ll_udp_address": "127.0.0.1",
+  "ll_udp_port": 0,
+  "ll_dtls_port": 6443,
+  "ll_dtls_psks": {
+    "device-01": "<64 hexadecimal digits>"
+  },
+  "ll_auth_mode": "required"
+}
+```
+
+CoreServer rereads `ll_dtls_psks` every 15 seconds while the DTLS listener is enabled. New
+handshakes use the updated keys once the reload succeeds. Established sessions continue with
+their negotiated traffic keys.
+
+With `ll_auth_mode` set to `required`, create `users.json` beside `config.json`. Replace the password
+placeholder and provision that password separately from the transport PSK.
+
+```json
+[
+  { "login": "line-01", "password": "<client LL-auth password>" }
+]
+```
+
+1. Point the client at `127.0.0.1:6443` for this example. Select DTLS 1.3 and
+   `TLS_AES_128_GCM_SHA256`. Supply `device-01` as the external PSK identity and decode the server's
+   64 hex digits into the 32-byte PSK. This setup can operate without certificates.
+2. Wait for the DTLS handshake to succeed. Then send LL-auth with the `line-01` credentials inside
+   a DTLS application datagram and wait for `AuthOk`.
+3. Send the LL Connect packet over the same DTLS session and wait for its response. Carry each
+   subsequent LL packet, including keep-alives and Disconnect, in one DTLS application datagram.
+
+See the [LL DTLS transport profile](LL_DTLS.md) for limits, key rotation, and shutdown behavior.
 
 ## Linking two core servers
 
@@ -160,7 +248,9 @@ sides dial, one connection is kept. Example for servers `a.example.org` (network
 ```
 
 Each server stores the key under **its own name for the wire**, exactly as written in its `wires`.
-The key must be the same on both sides.
+The key must be the same on both sides. Upgrade both ends of a TCP wire together because v1.6 uses a
+new handshake. The existing `seckeys` format is compatible. To rotate a key, exchange a fresh random
+key over a trusted channel, update both configurations and restart both servers.
 
 ## I2P peering
 

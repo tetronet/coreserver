@@ -143,7 +143,7 @@ static class IcspNet
                 else if (link.DuplicateOf == null && !reported)
                 {
                     reported = true;
-                    Log.Info($"ICSP: {wire} accepted the connection but never introduced itself (does it have our IP in its wires and the same key in seckeys?)");
+                    Log.Info($"ICSP: {wire} accepted the connection but never introduced itself (check the wire IP, CableEncryption version and seckeys)");
                 }
             }
             catch (Exception e) when (!stopping.IsCancellationRequested)
