@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 
 namespace CoreServer;
 
-// CableEncryption v1.6 authenticates fresh P-256 ECDH shares using the wire's pre-shared key.
+// CableEncryption v1.7 authenticates fresh P-256 ECDH shares using the wire's pre-shared key.
 // The ordered public shares bind the handshake to its roles and to this connection. Only the
 // ephemeral ECDH secret is used as input key material for the traffic keys.
 static class CableEncryption
@@ -22,9 +22,9 @@ static class CableEncryption
     const int ProofBytes = 32;
     const int HelloBytes = ShareBytes + ProofBytes;
 
-    static ReadOnlySpan<byte> ClientHelloLabel => "CableEncryption v1.6 client hello"u8;
-    static ReadOnlySpan<byte> ServerHelloLabel => "CableEncryption v1.6 server hello"u8;
-    static ReadOnlySpan<byte> SessionLabel => "CableEncryption v1.6 session keys"u8;
+    static ReadOnlySpan<byte> ClientHelloLabel => "CableEncryption v1.7 client hello"u8;
+    static ReadOnlySpan<byte> ServerHelloLabel => "CableEncryption v1.7 server hello"u8;
+    static ReadOnlySpan<byte> SessionLabel => "CableEncryption v1.7 session keys"u8;
 
     public static byte[] NewKey() => RandomNumberGenerator.GetBytes(KeyBytes);
 
@@ -70,7 +70,7 @@ static class CableEncryption
                     await stream.ReadExactlyAsync(hello, cancellation);
                     hello.AsMemory(0, ShareBytes).CopyTo(serverShare);
                     if (!MatchesHello(key, ServerHelloLabel, shares, hello.AsSpan(ShareBytes)))
-                        throw new InvalidDataException("CableEncryption v1.6 server authentication failed");
+                        throw new InvalidDataException("CableEncryption v1.7 server authentication failed");
                     DeriveSessionKeys(local, serverShare.Span, shares, sessionKeys);
                 }
                 else
@@ -93,13 +93,13 @@ static class CableEncryption
                 await stream.WriteAsync(hello, cancellation);
                 await stream.ReadExactlyAsync(hello.AsMemory(0, ProofBytes), cancellation);
                 if (!CryptographicOperations.FixedTimeEquals(finish, hello.AsSpan(0, ProofBytes)))
-                    throw new InvalidDataException("CableEncryption v1.6 client key confirmation failed");
+                    throw new InvalidDataException("CableEncryption v1.7 client key confirmation failed");
             }
 
             int sendOffset = dialed ? 0 : KeyBytes;
             int receiveOffset = dialed ? KeyBytes : 0;
-            var send = new CableCipher(sessionKeys.AsSpan(sendOffset, KeyBytes));
-            try { return (send, new CableCipher(sessionKeys.AsSpan(receiveOffset, KeyBytes))); }
+            var send = new CableCipher(sessionKeys.AsSpan(sendOffset, KeyBytes), sending: true);
+            try { return (send, new CableCipher(sessionKeys.AsSpan(receiveOffset, KeyBytes), sending: false)); }
             catch { send.Dispose(); throw; }
         }
         finally
@@ -115,7 +115,7 @@ static class CableEncryption
             if (MatchesHello(key, ClientHelloLabel, hello[..ShareBytes], hello[ShareBytes..]))
                 return key;
         }
-        throw new InvalidDataException("CableEncryption v1.6 client authentication failed");
+        throw new InvalidDataException("CableEncryption v1.7 client authentication failed");
     }
 
     static bool MatchesHello(ReadOnlySpan<byte> key, ReadOnlySpan<byte> label,
@@ -151,7 +151,7 @@ static class CableEncryption
         }
         catch (CryptographicException e)
         {
-            throw new InvalidDataException("Invalid CableEncryption v1.6 ECDH share", e);
+            throw new InvalidDataException("Invalid CableEncryption v1.7 ECDH share", e);
         }
         try
         {
@@ -169,12 +169,52 @@ static class CableEncryption
 // One direction of one connection. Not thread-safe: one sender, one receiver.
 sealed class CableCipher : IDisposable
 {
-    readonly AesGcm aes;
+    const uint RekeyFlag = 1u << 31;
+    const int MinRekeyMs = 15_000;
+    const int MaxRekeyMs = 600_000;
+    readonly byte[] nextSecret = new byte[CableEncryption.KeyBytes];
+    readonly bool sending;
+    AesGcm aes;
+    long rekeyAt;
+    bool rekeyAfterBody;
     ulong counter;
 
-    public CableCipher(ReadOnlySpan<byte> sessionKey) => aes = new AesGcm(sessionKey, CableEncryption.TagBytes);
+    public CableCipher(ReadOnlySpan<byte> initialSecret, bool sending)
+    {
+        this.sending = sending;
+        aes = DeriveKey(initialSecret);
+    }
 
-    public void Dispose() => aes.Dispose();
+    public void Dispose()
+    {
+        CryptographicOperations.ZeroMemory(nextSecret);
+        aes.Dispose();
+    }
+
+    // Each step yields a traffic key and a separate secret for the next step.
+    AesGcm DeriveKey(ReadOnlySpan<byte> secret)
+    {
+        Span<byte> material = stackalloc byte[2 * CableEncryption.KeyBytes];
+        try
+        {
+            HKDF.Expand(HashAlgorithmName.SHA256, secret, material, "CableEncryption v1.7 traffic update"u8);
+            material[CableEncryption.KeyBytes..].CopyTo(nextSecret);
+            counter = 0;
+            if (sending)
+                rekeyAt = Environment.TickCount64 + RandomNumberGenerator.GetInt32(MinRekeyMs, MaxRekeyMs + 1);
+            return new AesGcm(material[..CableEncryption.KeyBytes], CableEncryption.TagBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(material);
+        }
+    }
+
+    void Rekey()
+    {
+        aes.Dispose();
+        aes = DeriveKey(nextSecret);
+    }
 
     void NextNonce(Span<byte> nonce)
     {
@@ -188,7 +228,8 @@ sealed class CableCipher : IDisposable
         Span<byte> nonce = stackalloc byte[CableEncryption.NonceBytes];
         int n = frame.Length + padding;
         var length = dst[..4];
-        BinaryPrimitives.WriteUInt32BigEndian(length, (uint)n);
+        bool update = Environment.TickCount64 >= rekeyAt;
+        BinaryPrimitives.WriteUInt32BigEndian(length, (uint)n | (update ? RekeyFlag : 0));
         NextNonce(nonce);
         aes.Encrypt(nonce, length, length, dst.Slice(4, CableEncryption.TagBytes));
 
@@ -197,6 +238,7 @@ sealed class CableCipher : IDisposable
         body[frame.Length..].Clear(); // padding: encrypted, so it looks random anyway
         NextNonce(nonce);
         aes.Encrypt(nonce, body, body, dst.Slice(CableEncryption.LengthBlock + n, CableEncryption.TagBytes));
+        if (update) Rekey();
         return CableEncryption.Overhead + n;
     }
 
@@ -205,16 +247,23 @@ sealed class CableCipher : IDisposable
     {
         length = 0;
         if (!Open(block[..4], block.Slice(4, CableEncryption.TagBytes))) return false;
-        length = BinaryPrimitives.ReadUInt32BigEndian(block);
+        uint header = BinaryPrimitives.ReadUInt32BigEndian(block);
+        rekeyAfterBody = (header & RekeyFlag) != 0;
+        length = header & ~RekeyFlag;
         return true;
     }
 
     // record = [body][tag]; the body is decrypted in place
-    public bool OpenBody(Span<byte> record) =>
-        Open(record[..^CableEncryption.TagBytes], record[^CableEncryption.TagBytes..]);
-
-    // the body of a skipped (too big) record still used up a nonce
-    public void SkipBody() => counter++;
+    public bool OpenBody(Span<byte> record)
+    {
+        if (!Open(record[..^CableEncryption.TagBytes], record[^CableEncryption.TagBytes..])) return false;
+        if (rekeyAfterBody)
+        {
+            rekeyAfterBody = false;
+            Rekey();
+        }
+        return true;
+    }
 
     bool Open(Span<byte> data, ReadOnlySpan<byte> tag)
     {

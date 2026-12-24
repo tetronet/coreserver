@@ -16,8 +16,8 @@ Community: [t.me/TetronetCommunications](https://t.me/TetronetCommunications)
   from other networks that claim to come from ours are dropped.
 - **Links between core servers (ICSP)** with a routing table that updates itself. Routes appear and
   disappear as links go up and down (with split horizon), and the hop count (`max_hops`) is limited.
-- **Encryption of the wires (CableEncryption v1.6)**: TCP links authenticate an ephemeral ECDH handshake
-  with pre-shared keys. Each connection gets fresh AES-256-GCM keys, one per direction. Small packets
+- **Encryption of the wires (CableEncryption v1.7)**: TCP links authenticate an ephemeral ECDH handshake
+  with pre-shared keys. AES-256-GCM keys rotate independently in each direction. Small packets
   still get random padding and keep-alives go out at random intervals.
 - **Overload protection**: each connection has a bounded send queue. When it's full, new packets are
   dropped (tail drop), packets that wait too long are dropped too, and connections that are stuck get
@@ -304,11 +304,11 @@ sides dial, one connection is kept. Example for servers `a.example.org` (network
 ```
 
 Each server stores the key under **its own name for the wire**, exactly as written in its `wires`.
-The key must be the same on both sides. Upgrade both ends of a TCP wire together because v1.6 uses a
+The key must be the same on both sides. Upgrade both ends of a TCP wire together because v1.7 uses a
 new handshake. The existing `seckeys` format is compatible. To rotate a key, exchange a fresh random
 key over a trusted channel, update both configurations and restart both servers.
 
-## CableEncryption v1.6 over TCP
+## CableEncryption v1.7 over TCP
 
 The dialer opens the TCP connection and the acceptor receives it. Both use the wire PSK to authenticate fresh ephemeral ECDH shares. Each connection derives independent traffic keys for the two directions. The following format applies to TCP ICSP links.
 
@@ -322,8 +322,8 @@ Let `C` be the dialer's share, `S` the acceptor's share, and `T = C || S`. The h
 
 | Step | Direction | Bytes | Wire contents |
 | --- | --- | ---: | --- |
-| Client hello | Dialer → acceptor | 96 | `C || HMAC(PSK, "CableEncryption v1.6 client hello" || C)` |
-| Server hello | Acceptor → dialer | 96 | `S || HMAC(PSK, "CableEncryption v1.6 server hello" || T)` |
+| Client hello | Dialer → acceptor | 96 | `C || HMAC(PSK, "CableEncryption v1.7 client hello" || C)` |
+| Server hello | Acceptor → dialer | 96 | `S || HMAC(PSK, "CableEncryption v1.7 server hello" || T)` |
 | Client finish | Dialer → acceptor | 32 | `HMAC(K_confirm, T)` |
 
 1. The acceptor verifies the client hello proof before initiating ECDH. CoreServer restricts incoming connections to the IP addresses of configured TCP wires. When multiple wires share the source IP, the acceptor selects the PSK whose proof matches.
@@ -338,14 +338,14 @@ Compare proofs in constant time. CoreServer closes the connection on handshake f
 
 ```text
 salt = SHA256(C || S)
-info = "CableEncryption v1.6 session keys"
+info = "CableEncryption v1.7 session keys"
 OKM  = HKDF-SHA256(IKM=Z, salt=salt, info=info, L=96)
 ```
 
 | Offset in `OKM` | Bytes | Use |
 | ---: | ---: | --- |
-| 0 | 32 | AES-256-GCM key for dialer → acceptor |
-| 32 | 32 | AES-256-GCM key for acceptor → dialer |
+| 0 | 32 | Initial secret for dialer → acceptor |
+| 32 | 32 | Initial secret for acceptor → dialer |
 | 64 | 32 | `K_confirm`, the client finish HMAC key |
 
 The PSK is used for the hello proofs. CoreServer disposes of the ephemeral private key after deriving the session keys and clears its raw shared secret and temporary key material when it finishes using them.
@@ -358,19 +358,33 @@ Each record contains two AES-256-GCM outputs. Both use the traffic key for the d
 length ciphertext (4) || length tag (16) || body ciphertext (N) || body tag (16)
 ```
 
-The length plaintext is `N` encoded as an unsigned 32-bit big-endian integer. `N` counts the body plaintext, including padding. The full wire record is `N + 36` bytes. The receiver authenticates the length before using it.
+The length plaintext is an unsigned 32-bit big-endian integer. Bit 31 signals a key update after this record. The lower 31 bits encode `N`. `N` counts the body plaintext, including padding. The full wire record is `N + 36` bytes. The receiver authenticates the length before using it.
 
 The body plaintext is one complete ICSP frame followed by optional padding. The frame starts with its own unsigned 32-bit big-endian length `M`, which counts the ICSP type byte and payload. A valid body has `N >= 5`, `M >= 1`, and `4 + M <= N`. CoreServer passes the first `4 + M` bytes to ICSP and discards the remaining bytes. The sender appends a uniformly random count of 0 to 255 zero bytes for frame sizes below 1,024 bytes, measured before padding. Larger frames get zero bytes of padding.
 
+#### Traffic key updates
+
+Each direction starts with its own 32-byte secret from the handshake. At initialization and each update, compute
+
+```text
+material = HKDF-Expand-SHA256(PRK=secret, info="CableEncryption v1.7 traffic update", L=64)
+traffic_key = material[0:32]
+next_secret = material[32:64]
+```
+
+The sender independently draws a uniform delay of 15,000 to 600,000 milliseconds inclusive for each key. The first outgoing record at or after the deadline sets the update bit. During idle periods this can be a keep-alive. Both sides use the old key for the entire marked record. The sender advances after sealing it and the receiver advances only after authenticating its body. Each replaces the secret with next_secret, disposes of the old cipher, clears temporary material and resets the nonce counter to zero for the new key. The receiver needs no timer.
+
+Disclosure of a traffic key exposes records protected by that key in one direction. Disclosure of the retained next secret can expose later keys in that direction until a fresh handshake. A key update does not perform a new ECDH exchange.
+
 #### Nonces and receive behavior
 
-Each direction has its own unsigned 64-bit counter, initialized to zero after the handshake. The 12-byte nonce is four zero bytes followed by the current counter encoded as a big-endian integer. Consume one counter value for the length and the next for the body. The first record uses counter values `0` and `1`, the second uses `2` and `3`, and so on. Nonces are implicit on the wire.
+Each direction has its own unsigned 64-bit counter, initialized to zero for each traffic key. The 12-byte nonce is four zero bytes followed by the current counter encoded as a big-endian integer. Consume one counter value for the length and the next for the body. The first record uses counter values `0` and `1`, the second uses `2` and `3`, and so on. Nonces are implicit on the wire.
 
-CoreServer closes the connection on an invalid length tag, a processed body with an invalid tag, or a malformed ICSP frame boundary. If an authenticated length announces a record larger than 4 MiB including its 36-byte overhead, CoreServer discards the body and its tag without decrypting them. It still consumes the body nonce so the next record starts at the correct counter value.
+CoreServer closes the connection on an invalid length or body tag, a malformed ICSP frame boundary, or an authenticated length that exceeds the 4 MiB record limit including the 36-byte overhead. The sender drops oversized TCP data frames before queuing them.
 
 ### Security properties
 
-Later disclosure of the PSK alone does not reveal the traffic keys of recorded v1.6 sessions, assuming the ephemeral private keys and derived secrets stayed private. A party that obtains the PSK can authenticate new connections until both peers rotate it. The client finish binds the handshake to the fresh acceptor share, so replaying a prior exchange cannot establish a new ICSP session.
+Later disclosure of the PSK alone does not reveal the traffic keys of recorded v1.7 sessions, assuming the ephemeral private keys and derived secrets stayed private. A party that obtains the PSK can authenticate new connections until both peers rotate it. The client finish binds the handshake to the fresh acceptor share, so replaying a prior exchange cannot establish a new ICSP session.
 
 An observer can see the handshake messages, endpoint addresses, connection timing, and traffic volumes. Record encryption hides the ICSP frame contents and the explicit record length fields. Padding varies the size of short records.
 
@@ -432,7 +446,7 @@ Compare a SHA-256 fingerprint of the same 32 raw key bytes over a separate authe
 - Delete the message with the key from both devices, if the timer hasn't done it already.
 - Make `config.json` readable only by the server's user: `chmod 600 config.json`. The server warns if
   other users can read it.
-- If a key may have leaked, replace it with a new one on both sides right away. A leaked PSK allows new connections until rotation. The ephemeral keys protect past v1.6 sessions if their secrets remained private.
+- If a key may have leaked, replace it with a new one on both sides right away. A leaked PSK allows new connections until rotation. The ephemeral keys protect past v1.7 sessions if their secrets remained private.
 
 ## Debug logging
 

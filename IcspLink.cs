@@ -21,7 +21,7 @@ namespace CoreServer;
 sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bool i2p = false)
 {
     const int ReceiveBufferBytes = 256 * 1024;   // several big Transmit frames per read (there are few links)
-    const int MaxBufferedFrame = 4 * 1024 * 1024; // bigger frames are skipped unread (unknown type, absurd size)
+    const int MaxBufferedFrame = 4 * 1024 * 1024;
     const int SendBatchBytes = 256 * 1024;
     const int MaxControlBacklog = 10000;          // control frames a neighbor lets pile up before it's dropped
 
@@ -97,7 +97,11 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
         }
         catch (OperationCanceledException) when (!cts.IsCancellationRequested)
         {
-            throw SecurityProblem("CableEncryption v1.6 handshake timed out");
+            throw SecurityProblem("CableEncryption v1.7 handshake timed out");
+        }
+        catch (EndOfStreamException) when (!cts.IsCancellationRequested)
+        {
+            throw SecurityProblem("CableEncryption v1.7 handshake ended early");
         }
         catch (InvalidDataException e)
         {
@@ -143,7 +147,6 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(ReceiveBufferBytes);
         int start = 0, end = 0;
-        long skip = 0;      // bytes of an oversized record still to throw away
         long body = -1;     // body size of the record at `start` once its length block is decrypted
         try
         {
@@ -153,14 +156,6 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
                 while (true)
                 {
                     int available = end - start;
-                    if (skip > 0)
-                    {
-                        int k = (int)Math.Min(skip, available);
-                        skip -= k;
-                        start += k;
-                        if (skip > 0) break;
-                        continue;
-                    }
                     if (body < 0)
                     {
                         if (available < CableEncryption.LengthBlock) break;
@@ -169,13 +164,7 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
                         if (length < Icsp.HeaderBytes) throw new InvalidDataException($"record of {length} bytes is too short");
                         body = length;
                         if (CableEncryption.Overhead + body > MaxBufferedFrame)
-                        {
-                            Log.Debug($"ICSP: {Name}: skipping a {body}-byte record");
-                            receiveCipher.SkipBody();
-                            skip = CableEncryption.Overhead + body;
-                            body = -1;
-                            continue;
-                        }
+                            throw SecurityProblem($"CableEncryption record exceeds {MaxBufferedFrame} bytes");
                     }
                     long total = CableEncryption.Overhead + body;
                     if (available < total)
@@ -395,9 +384,15 @@ sealed class IcspLink(Socket socket, bool dialed, string name, byte[][] keys, bo
         && Volatile.Read(ref queuedBytes) + length <= Config.IcspMaxSendQueueBytes
         && Volatile.Read(ref SendQueue.TotalQueuedBytes) + length <= Config.MaxTotalQueuedBytes;
 
-    // Data packets (Transmit frames). Takes ownership of the buffer; dropped when the queue is full.
+    // Data packets (Transmit frames). Takes ownership of the buffer.
     public void SendPacket(Outgoing m)
     {
+        if (!i2p && m.Length > MaxBufferedFrame - CableEncryption.Overhead)
+        {
+            m.Release();
+            Log.Debug($"ICSP: packet to {Name} exceeds the CableEncryption record limit, dropped");
+            return;
+        }
         if (!Ready)
         {
             m.Release();
